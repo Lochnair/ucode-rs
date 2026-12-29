@@ -4,21 +4,72 @@ use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::rc::Rc;
 
 use ucode_sys as sys;
 
 use crate::error::{Error, Result};
+use crate::sync::MaybeSend;
 use crate::value::{RootedValue, Value};
 use crate::vm::{Context, Vm};
 
 pub(crate) const RUST_CLOSURE_TYPE: &CStr = c"__ucode_rs_closure__";
 
+#[cfg(feature = "send")]
+pub(crate) type CallbackFn<'a> =
+    Box<dyn for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + Send + 'a>;
+
+#[cfg(not(feature = "send"))]
 pub(crate) type CallbackFn<'a> =
     Box<dyn for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'a>;
 
+#[cfg(feature = "send")]
+type ScopeSlot = std::sync::Arc<parking_lot::Mutex<Option<CallbackFn<'static>>>>;
+
+#[cfg(not(feature = "send"))]
+type ScopeSlot = std::rc::Rc<RefCell<Option<CallbackFn<'static>>>>;
+
+#[cfg(feature = "send")]
+struct ClosureBox {
+    inner: parking_lot::Mutex<CallbackFn<'static>>,
+}
+
+#[cfg(not(feature = "send"))]
 struct ClosureBox {
     inner: RefCell<CallbackFn<'static>>,
+}
+
+impl ClosureBox {
+    fn new(cb: CallbackFn<'static>) -> Self {
+        #[cfg(feature = "send")]
+        {
+            Self {
+                inner: parking_lot::Mutex::new(cb),
+            }
+        }
+        #[cfg(not(feature = "send"))]
+        {
+            Self {
+                inner: RefCell::new(cb),
+            }
+        }
+    }
+
+    fn call<'ctx>(&self, ctx: &'ctx mut Context<'_>) -> Result<Value<'ctx>> {
+        #[cfg(feature = "send")]
+        {
+            let Some(mut f) = self.inner.try_lock() else {
+                return Err(Error::runtime("re-entrant call to Rust closure"));
+            };
+            f(ctx)
+        }
+        #[cfg(not(feature = "send"))]
+        {
+            let Ok(mut f) = self.inner.try_borrow_mut() else {
+                return Err(Error::runtime("re-entrant call to Rust closure"));
+            };
+            f(ctx)
+        }
+    }
 }
 
 /// Format a Rust panic payload into a readable message.
@@ -88,11 +139,7 @@ unsafe extern "C" fn closure_trampoline(
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let mut ctx = Context::from_raw(vm_ptr, nargs);
-
-        let Ok(mut f) = closure_box.inner.try_borrow_mut() else {
-            return Err(Error::runtime("re-entrant call to Rust closure"));
-        };
-        let val = f(&mut ctx)?;
+        let val = closure_box.call(&mut ctx)?;
         val.assert_same_vm(vm_ptr);
         Ok(val.into_raw())
     }));
@@ -113,6 +160,7 @@ unsafe extern "C" fn closure_trampoline(
 
 impl Vm {
     pub(crate) fn ensure_closure_type(&self) {
+        let _guard = self.inner.lock();
         if self.inner.is_closure_type_registered() {
             return;
         }
@@ -133,10 +181,9 @@ impl Vm {
     }
 
     fn create_closure_box(&self, cb: CallbackFn<'static>) -> Value<'_> {
+        let _guard = self.inner.lock();
         self.ensure_closure_type();
-        let boxed = Box::new(ClosureBox {
-            inner: RefCell::new(cb),
-        });
+        let boxed = Box::new(ClosureBox::new(cb));
         let raw_data = Box::into_raw(boxed) as *mut libc::c_void;
         unsafe {
             let res = sys::uc_shim_resource_create(
@@ -159,18 +206,18 @@ impl Vm {
     /// bytecode overhead.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + MaybeSend + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
 
     /// Wrap a `'static` Rust `FnMut` closure as a callable `ucode` value.
     ///
-    /// Re-entrant calls into the same `FnMut` closure are caught via `RefCell::try_borrow_mut`
-    /// and converted into a `ucode` runtime exception rather than causing aliased `&mut` UB.
+    /// Re-entrant calls into the same `FnMut` closure are caught and converted into a
+    /// `ucode` runtime exception rather than causing aliased `&mut` UB.
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + MaybeSend + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
@@ -199,7 +246,7 @@ impl Vm {
 /// Invariant in `'env` to prevent lifetime smuggling.
 pub struct Scope<'vm, 'env> {
     vm: &'vm mut Vm,
-    slots: RefCell<Vec<Rc<RefCell<Option<CallbackFn<'static>>>>>>,
+    slots: RefCell<Vec<ScopeSlot>>,
     _env: PhantomData<fn(&'env ()) -> &'env ()>,
 }
 
@@ -207,7 +254,7 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// Wrap a non-`'static` `Fn` closure borrowing `'env` as a callable `ucode` value.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'env,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + MaybeSend + 'env,
     {
         self.create_function_mut(f)
     }
@@ -218,21 +265,32 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// returns, it raises a `ucode` runtime exception (`"scoped Rust callback called after scope expired"`).
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'env,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + MaybeSend + 'env,
     {
         let boxed: CallbackFn<'env> = Box::new(f);
-        // SAFETY: We erase `'env` to `'static` only to store the closure inside an Rc slot
-        // tracked by `self.slots`. `Scope::drop` unconditionally clears every slot to `None`
-        // (dropping `boxed`) before `'env` can end, even when unwinding.
+        // SAFETY: We erase `'env` to `'static` only to store the closure inside a slot tracked
+        // by `self.slots`. `Scope::drop` unconditionally clears every slot to `None` (dropping
+        // `boxed`) before `'env` can end, even when unwinding, aborting if a slot cannot be locked.
         let erased: CallbackFn<'static> = unsafe { std::mem::transmute(boxed) };
-        let slot: Rc<RefCell<Option<CallbackFn<'static>>>> = Rc::new(RefCell::new(Some(erased)));
-        self.slots.borrow_mut().push(Rc::clone(&slot));
 
-        let slot_for_cb = Rc::clone(&slot);
+        #[cfg(feature = "send")]
+        let slot: ScopeSlot = std::sync::Arc::new(parking_lot::Mutex::new(Some(erased)));
+        #[cfg(not(feature = "send"))]
+        let slot: ScopeSlot = std::rc::Rc::new(RefCell::new(Some(erased)));
+
+        self.slots.borrow_mut().push(slot.clone());
+
+        let slot_for_cb = slot;
         let wrapper: CallbackFn<'static> = Box::new(move |ctx| {
+            #[cfg(feature = "send")]
+            let mut guard = slot_for_cb
+                .try_lock()
+                .ok_or_else(|| Error::runtime("re-entrant call to scoped Rust callback"))?;
+            #[cfg(not(feature = "send"))]
             let mut guard = slot_for_cb
                 .try_borrow_mut()
                 .map_err(|_| Error::runtime("re-entrant call to scoped Rust callback"))?;
+
             let cb = guard
                 .as_mut()
                 .ok_or_else(|| Error::runtime("scoped Rust callback called after scope expired"))?;
@@ -291,9 +349,15 @@ impl<'vm, 'env> Scope<'vm, 'env> {
 impl Drop for Scope<'_, '_> {
     fn drop(&mut self) {
         // Drain in reverse (LIFO) order and guarantee every slot is cleared before `'env` ends.
-        // If a slot were somehow still borrowed, abort cleanly rather than allowing a `'env`
-        // borrow to escape its lifetime.
+        // If a slot were somehow still borrowed/locked, abort cleanly rather than allowing a
+        // `'env` borrow to escape its lifetime.
         for slot in self.slots.get_mut().drain(..).rev() {
+            #[cfg(feature = "send")]
+            match slot.try_lock() {
+                Some(mut guard) => *guard = None,
+                None => std::process::abort(),
+            }
+            #[cfg(not(feature = "send"))]
             match slot.try_borrow_mut() {
                 Ok(mut guard) => *guard = None,
                 Err(_) => std::process::abort(),

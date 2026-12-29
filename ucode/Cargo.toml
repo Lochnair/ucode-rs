@@ -8,9 +8,11 @@ description = "Safe, idiomatic Rust wrapper for OpenWrt's libucode"
 [features]
 default = []
 vendored = ["ucode-sys/vendored"]
+send = ["dep:parking_lot"]
 
 [dependencies]
 libc = "0.2"
+parking_lot = { version = "0.12", optional = true }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 ucode-sys = { path = "../ucode-sys" }

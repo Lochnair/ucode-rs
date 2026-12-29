@@ -9,6 +9,7 @@ use ucode_sys as sys;
 
 use crate::callback::{format_panic_payload, raise_error_on_vm, raise_str_on_vm};
 use crate::error::{Error, Result};
+use crate::sync::{with_vm_lock, MaybeSend};
 use crate::value::Value;
 use crate::vm::{Context, Vm};
 
@@ -17,7 +18,7 @@ fn method_table_type_name(type_name: &str) -> String {
 }
 
 /// Trait for exposing custom Rust structs as `ucode` resources with methods.
-pub trait UserData: Sized + 'static {
+pub trait UserData: Sized + MaybeSend + 'static {
     /// Resource type name exposed to `ucode` (e.g. `"myapp.Counter"`).
     /// Must not contain interior NUL bytes.
     fn type_name() -> &'static str {
@@ -28,9 +29,23 @@ pub trait UserData: Sized + 'static {
     fn methods(_methods: &mut UserDataMethods<Self>) {}
 }
 
+#[cfg(feature = "send")]
+type ImmutableMethod<T> =
+    Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>> + Send>;
+#[cfg(not(feature = "send"))]
+type ImmutableMethod<T> =
+    Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>>>;
+
+#[cfg(feature = "send")]
+type MutableMethod<T> =
+    Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>> + Send>;
+#[cfg(not(feature = "send"))]
+type MutableMethod<T> =
+    Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>>>;
+
 enum MethodKind<T> {
-    Immutable(Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>>>),
-    Mutable(Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>>>),
+    Immutable(ImmutableMethod<T>),
+    Mutable(MutableMethod<T>),
 }
 
 /// Builder for registering methods on a [`UserData`] type.
@@ -48,7 +63,7 @@ impl<T> UserDataMethods<T> {
     /// Register a method that borrows `&T` immutably.
     pub fn add_method<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>> + MaybeSend + 'static,
     {
         self.methods
             .insert(name.into(), MethodKind::Immutable(Box::new(f)));
@@ -60,7 +75,7 @@ impl<T> UserDataMethods<T> {
     /// converted into a `ucode` runtime exception.
     pub fn add_method_mut<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>> + MaybeSend + 'static,
     {
         self.methods
             .insert(name.into(), MethodKind::Mutable(Box::new(f)));
@@ -206,6 +221,7 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
 impl Vm {
     /// Ensure a [`UserData`] type and its methods are registered on this VM.
     fn ensure_userdata_type<T: UserData>(&self) -> Result<*const libc::c_char> {
+        let _guard = self.inner.lock();
         let type_name = T::type_name();
         let type_id = TypeId::of::<T>();
 
@@ -278,6 +294,7 @@ impl Vm {
 
     /// Wrap a Rust [`UserData`] value as a `ucode` resource.
     pub fn create_userdata<T: UserData>(&self, value: T) -> Result<Value<'_>> {
+        let _guard = self.inner.lock();
         let interned_name = self.ensure_userdata_type::<T>()?;
         let boxed = Box::new(UserDataBox {
             type_id: TypeId::of::<T>(),
@@ -326,20 +343,22 @@ impl Value<'_> {
         let cstr = CString::new(type_name)
             .map_err(|_| Error::Conversion("UserData type name contains interior NUL".into()))?;
         unsafe {
-            let ptr = sys::ucv_resource_data(self.raw, cstr.as_ptr());
-            if ptr.is_null() {
-                return Err(Error::type_error(format!(
-                    "expected `{type_name}`, got `{}`",
-                    self.type_name()
-                )));
-            }
-            let ud_box = &*(ptr as *const UserDataBox<T>);
-            if ud_box.type_id != TypeId::of::<T>() {
-                return Err(Error::type_error(format!(
-                    "UserData type mismatch for `{type_name}`"
-                )));
-            }
-            Ok(ud_box)
+            with_vm_lock(self.vm_ptr, || {
+                let ptr = sys::ucv_resource_data(self.raw, cstr.as_ptr());
+                if ptr.is_null() {
+                    return Err(Error::type_error(format!(
+                        "expected `{type_name}`, got `{}`",
+                        self.type_name()
+                    )));
+                }
+                let ud_box = &*(ptr as *const UserDataBox<T>);
+                if ud_box.type_id != TypeId::of::<T>() {
+                    return Err(Error::type_error(format!(
+                        "UserData type mismatch for `{type_name}`"
+                    )));
+                }
+                Ok(ud_box)
+            })
         }
     }
 }

@@ -5,11 +5,12 @@ use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use ucode_sys as sys;
 
 use crate::error::{Error, Exception, Result};
+use crate::sync::{vm_rc_as_ptr, vm_rc_clone_from_raw, vm_rc_ptr_eq, VmLock, VmLockGuard, VmRc};
 use crate::value::{RootedValue, Value};
 
 const ROOT_TABLE_KEY: &CStr = c"__ucode_rs_roots__";
@@ -48,13 +49,51 @@ impl Default for VmConfig {
     }
 }
 
+/// Shared state backing [`BreakHandle`], decoupling watchdog interruption from the VM
+/// execution mutex while preventing teardown races with `uc_vm_free`.
+struct BreakState {
+    vm_ptr: Mutex<Option<*mut sys::uc_vm_t>>,
+}
+
+// SAFETY: `vm_ptr` is only accessed while holding the `BreakState` mutex, solely to invoke
+// `uc_vm_break_request(vm)` before `VmInner::drop` sets it to `None` and calls `uc_vm_free`.
+unsafe impl Send for BreakState {}
+unsafe impl Sync for BreakState {}
+
+/// A thread-safe handle (`Clone + Send + Sync`) for interrupting a running `ucode` script
+/// from another thread (such as a watchdog timer).
+///
+/// Calling [`BreakHandle::request_break`] never blocks on VM execution, and is a safe no-op
+/// if the [`Vm`] has already been dropped.
+#[derive(Clone)]
+pub struct BreakHandle {
+    state: Arc<BreakState>,
+}
+
+impl BreakHandle {
+    /// Request that the associated [`Vm`] interrupt execution at the next bytecode boundary
+    /// and return [`Error::Break`].
+    ///
+    /// Safe to call from any thread at any time, including after the [`Vm`] has been dropped.
+    pub fn request_break(&self) {
+        let guard = self.state.vm_ptr.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(vm_ptr) = *guard {
+            unsafe {
+                sys::uc_vm_break_request(vm_ptr);
+            }
+        }
+    }
+}
+
 /// Heap-pinned VM state shared between [`Vm`] and [`RootedValue`].
 ///
 /// Both `vm` (`uc_vm_t`) and `config` (`uc_parse_config_t`) are heap-allocated inside `Box`
 /// and never moved after `uc_vm_init`, satisfying `libucode`'s intrusive GC list pointers.
 pub(crate) struct VmInner {
+    lock: VmLock,
     vm: Box<UnsafeCell<sys::uc_vm_t>>,
     config: Box<UnsafeCell<sys::uc_parse_config_t>>,
+    break_state: Arc<BreakState>,
     root_free_slots: RefCell<Vec<usize>>,
     root_next_slot: Cell<usize>,
     /// `ucv_resource_type_add` stores the raw `const char *` name pointer without copying.
@@ -65,6 +104,14 @@ pub(crate) struct VmInner {
     userdata_types: RefCell<HashMap<String, TypeId>>,
     closure_type_registered: Cell<bool>,
 }
+
+// SAFETY: When `feature = "send"` is enabled, every operation accessing `uc_vm_t` or any
+// interior-mutable field of `VmInner` serializes through `self.lock` (`ReentrantMutex`), and
+// all Rust closures / `UserData` stored in the VM are required to be `Send`.
+#[cfg(feature = "send")]
+unsafe impl Send for VmInner {}
+#[cfg(feature = "send")]
+unsafe impl Sync for VmInner {}
 
 impl VmInner {
     pub(crate) fn new(cfg: VmConfig) -> Self {
@@ -95,8 +142,8 @@ impl VmInner {
             MaybeUninit::<sys::uc_vm_t>::zeroed().assume_init()
         }));
 
+        let vm_ptr = vm_box.get();
         unsafe {
-            let vm_ptr = vm_box.get();
             let cfg_ptr = config_box.get();
             sys::uc_vm_init(vm_ptr, cfg_ptr);
 
@@ -117,15 +164,26 @@ impl VmInner {
             sys::uc_vm_registry_set(vm_ptr, ROOT_TABLE_KEY.as_ptr(), roots);
         }
 
+        let break_state = Arc::new(BreakState {
+            vm_ptr: Mutex::new(Some(vm_ptr)),
+        });
+
         Self {
+            lock: VmLock::new(),
             vm: vm_box,
             config: config_box,
+            break_state,
             root_free_slots: RefCell::new(Vec::new()),
             root_next_slot: Cell::new(0),
             restype_names: RefCell::new(Vec::new()),
             userdata_types: RefCell::new(HashMap::new()),
             closure_type_registered: Cell::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> VmLockGuard<'_> {
+        self.lock.lock()
     }
 
     #[inline]
@@ -140,6 +198,7 @@ impl VmInner {
 
     /// Store a value in the VM registry root array and return its slot index.
     pub(crate) fn insert_root(&self, raw: *mut sys::uc_value_t) -> usize {
+        let _guard = self.lock();
         let slot = if let Some(s) = self.root_free_slots.borrow_mut().pop() {
             s
         } else {
@@ -163,6 +222,7 @@ impl VmInner {
 
     /// Clear a root slot and return it to the free list.
     pub(crate) fn remove_root(&self, slot: usize) {
+        let _guard = self.lock();
         unsafe {
             let roots = sys::uc_vm_registry_get(self.vm_ptr(), ROOT_TABLE_KEY.as_ptr());
             if !roots.is_null() {
@@ -174,6 +234,7 @@ impl VmInner {
 
     /// Intern a resource type name so its `const char *` pointer remains valid for the VM's lifetime.
     pub(crate) fn intern_restype_name(&self, name: &str) -> Result<*const libc::c_char> {
+        let _guard = self.lock();
         let cstr = CString::new(name)
             .map_err(|_| Error::Conversion("resource type name contains interior NUL".into()))?;
         let mut names = self.restype_names.borrow_mut();
@@ -186,26 +247,40 @@ impl VmInner {
     }
 
     pub(crate) fn lookup_userdata_type(&self, name: &str) -> Option<TypeId> {
+        let _guard = self.lock();
         self.userdata_types.borrow().get(name).copied()
     }
 
     pub(crate) fn record_userdata_type(&self, name: &str, type_id: TypeId) {
+        let _guard = self.lock();
         self.userdata_types
             .borrow_mut()
             .insert(name.to_string(), type_id);
     }
 
     pub(crate) fn is_closure_type_registered(&self) -> bool {
+        let _guard = self.lock();
         self.closure_type_registered.get()
     }
 
     pub(crate) fn mark_closure_type_registered(&self) {
+        let _guard = self.lock();
         self.closure_type_registered.set(true);
     }
 }
 
 impl Drop for VmInner {
     fn drop(&mut self) {
+        // Detach BreakHandle first so no watchdog thread can call `uc_vm_break_request`
+        // concurrently with `uc_vm_break_cleanup` / `uc_vm_free`.
+        {
+            let mut guard = self
+                .break_state
+                .vm_ptr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
         unsafe {
             (*self.vm_ptr()).reserved = ptr::null_mut();
             // Free the VM first while `config` and `restype_names` are still alive.
@@ -225,10 +300,11 @@ impl Drop for VmInner {
 /// handles. This guarantees at compile time that no unrooted [`Value`] (including children
 /// extracted from callback arguments) can survive across a `ucode` call or GC cycle.
 ///
-/// `!Send` and `!Sync`.
+/// Always `!Send` and `!Sync`.
 pub struct Context<'vm> {
     pub(crate) vm_ptr: *mut sys::uc_vm_t,
     pub(crate) nargs: usize,
+    pub(crate) _guard: Option<VmLockGuard<'vm>>,
     pub(crate) _marker: PhantomData<(&'vm mut (), *const ())>,
 }
 
@@ -238,6 +314,7 @@ impl<'vm> Context<'vm> {
         Self {
             vm_ptr,
             nargs,
+            _guard: None,
             _marker: PhantomData,
         }
     }
@@ -272,15 +349,14 @@ impl<'vm> Context<'vm> {
             .collect()
     }
 
-    fn clone_vm_inner(&self) -> Rc<VmInner> {
+    fn clone_vm_inner(&self) -> VmRc<VmInner> {
         unsafe {
             let ptr = (*self.vm_ptr).reserved as *const VmInner;
             assert!(
                 !ptr.is_null(),
                 "VmInner pointer missing from uc_vm_t.reserved"
             );
-            Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr)
+            vm_rc_clone_from_raw(ptr)
         }
     }
 
@@ -429,11 +505,14 @@ impl<'vm> Context<'vm> {
     }
 }
 
-/// Safe, single-threaded handle to a `libucode` virtual machine.
+/// Safe handle to a `libucode` virtual machine.
 ///
-/// `!Send` and `!Sync`.
+/// By default, `Vm` is `!Send` and `!Sync`. With the opt-in `send` feature enabled,
+/// `Vm` is `Send` (and `!Sync`), serializing VM access with a re-entrant mutex.
 pub struct Vm {
-    pub(crate) inner: Rc<VmInner>,
+    pub(crate) inner: VmRc<VmInner>,
+    // Cell<()> is Send + !Sync, ensuring Vm is always !Sync even when `send` is enabled.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl Vm {
@@ -444,22 +523,35 @@ impl Vm {
 
     /// Create a new `ucode` VM with custom configuration.
     pub fn with_config(config: VmConfig) -> Self {
-        let inner = Rc::new(VmInner::new(config));
+        let inner = VmRc::new(VmInner::new(config));
         // Store a non-owning pointer to VmInner in `uc_vm_t.reserved` (unused by libucode)
-        // so `Context::root` can root values from inside C callback trampolines.
+        // so `Context::root` and `with_vm_lock` can access `VmInner` from C trampolines and `Value`.
         unsafe {
-            (*inner.vm_ptr()).reserved = Rc::as_ptr(&inner) as *mut libc::c_void;
+            (*inner.vm_ptr()).reserved = vm_rc_as_ptr(&inner) as *mut libc::c_void;
         }
-        Self { inner }
+        Self {
+            inner,
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// Obtain a thread-safe [`BreakHandle`] (`Clone + Send + Sync`) that can interrupt
+    /// runaway scripts on this VM from another thread.
+    pub fn break_handle(&self) -> BreakHandle {
+        BreakHandle {
+            state: Arc::clone(&self.inner.break_state),
+        }
     }
 
     /// Serialize a Rust value directly into a `ucode` [`Value`].
     pub fn to_value<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<Value<'_>> {
+        let _guard = self.inner.lock();
         crate::serde_impl::to_value_raw(self.inner.vm_ptr(), value)
     }
 
     /// Deserialize a Rust value directly from a `ucode` [`Value`].
     pub fn from_value<T: serde::de::DeserializeOwned>(&self, value: &Value<'_>) -> Result<T> {
+        let _guard = self.inner.lock();
         crate::serde_impl::from_value(value)
     }
 
@@ -469,6 +561,7 @@ impl Vm {
         value: &Value<'_>,
         max_depth: usize,
     ) -> Result<T> {
+        let _guard = self.inner.lock();
         crate::serde_impl::from_value_with_max_depth(value, max_depth)
     }
 
@@ -477,7 +570,13 @@ impl Vm {
     /// Takes `&mut self` so no unrooted [`Value<'vm>`] can be held across [`Context::call`].
     #[inline]
     pub fn ctx(&mut self) -> Context<'_> {
-        unsafe { Context::from_raw(self.inner.vm_ptr(), 0) }
+        let guard = self.inner.lock();
+        Context {
+            vm_ptr: self.inner.vm_ptr(),
+            nargs: 0,
+            _guard: Some(guard),
+            _marker: PhantomData,
+        }
     }
 
     /// Root a short-lived [`Value`] so it survives garbage collection and VM execution.
@@ -486,13 +585,14 @@ impl Vm {
     /// Panics if `value` belongs to a different [`Vm`].
     pub fn root(&self, value: &Value<'_>) -> RootedValue {
         value.assert_same_vm(self.inner.vm_ptr());
-        RootedValue::new(Rc::clone(&self.inner), value.as_raw())
+        RootedValue::new(VmRc::clone(&self.inner), value.as_raw())
     }
 
     /// Trigger a full mark-and-sweep garbage collection cycle.
     ///
     /// Takes `&mut self` so no unrooted [`Value<'vm>`] can be alive across the collection.
     pub fn gc(&mut self) {
+        let _guard = self.inner.lock();
         unsafe {
             sys::ucv_gc(self.inner.vm_ptr());
         }
@@ -500,16 +600,19 @@ impl Vm {
 
     /// Enable automatic GC after every `interval` allocations.
     pub fn gc_start(&mut self, interval: u16) -> bool {
+        let _guard = self.inner.lock();
         unsafe { sys::uc_vm_gc_start(self.inner.vm_ptr(), interval) }
     }
 
     /// Disable automatic GC.
     pub fn gc_stop(&mut self) -> bool {
+        let _guard = self.inner.lock();
         unsafe { sys::uc_vm_gc_stop(self.inner.vm_ptr()) }
     }
 
     /// Return the global scope object (`global`).
     pub fn globals(&self) -> Value<'_> {
+        let _guard = self.inner.lock();
         let vm_ptr = self.inner.vm_ptr();
         unsafe { Value::from_borrowed(vm_ptr, sys::uc_vm_scope_get(vm_ptr)) }
     }
@@ -519,12 +622,14 @@ impl Vm {
     /// # Panics
     /// Panics if `value` belongs to a different [`Vm`].
     pub fn set_global(&self, name: &str, value: Value<'_>) -> bool {
+        let _guard = self.inner.lock();
         value.assert_same_vm(self.inner.vm_ptr());
         self.globals().object_set(name, value)
     }
 
     /// Get a global variable by name.
     pub fn get_global(&self, name: &str) -> Option<Value<'_>> {
+        let _guard = self.inner.lock();
         self.globals().object_get(name)
     }
 
@@ -535,11 +640,13 @@ impl Vm {
 
     /// Compile and execute a named `ucode` script, returning a GC-rooted [`RootedValue`].
     pub fn eval_named_rooted(&mut self, name: &str, source: &str) -> Result<RootedValue> {
+        let inner = VmRc::clone(&self.inner);
+        let _guard = inner.lock();
         let raw = {
             let val = self.eval_named(name, source)?;
             val.into_raw()
         };
-        let rooted = RootedValue::new(Rc::clone(&self.inner), raw);
+        let rooted = RootedValue::new(VmRc::clone(&inner), raw);
         unsafe { sys::ucv_put(raw) };
         Ok(rooted)
     }
@@ -555,6 +662,8 @@ impl Vm {
         name: &str,
         source: &str,
     ) -> Result<T> {
+        let inner = VmRc::clone(&self.inner);
+        let _guard = inner.lock();
         let val = self.eval_named(name, source)?;
         crate::serde_impl::from_value(&val)
     }
@@ -568,6 +677,7 @@ impl Vm {
 
     /// Compile and execute a `ucode` script with a custom chunk name (used in stacktraces).
     pub fn eval_named(&mut self, name: &str, source: &str) -> Result<Value<'_>> {
+        let _guard = self.inner.lock();
         let cname = CString::new(name)
             .map_err(|_| Error::InvalidSource("chunk name contains interior NUL".into()))?;
 
@@ -614,10 +724,12 @@ impl Vm {
             let vm_ptr = self.inner.vm_ptr();
             let mut retval: *mut sys::uc_value_t = ptr::null_mut();
             let status = sys::uc_vm_execute(vm_ptr, prog, &mut retval);
-            sys::uc_program_put(prog);
 
             match status {
-                sys::STATUS_OK => Ok(Value::from_owned(vm_ptr, retval)),
+                sys::STATUS_OK => {
+                    sys::uc_program_put(prog);
+                    Ok(Value::from_owned(vm_ptr, retval))
+                }
                 sys::STATUS_EXIT => {
                     let code = if !retval.is_null() && sys::ucv_type(retval) == sys::UC_INTEGER {
                         let c = sys::ucv_int64_get(retval) as i32;
@@ -627,15 +739,22 @@ impl Vm {
                         sys::ucv_put(retval);
                         (*vm_ptr).arg.s32
                     };
+                    sys::uc_program_put(prog);
                     Err(Error::Exit(code))
                 }
                 sys::STATUS_BREAK => {
                     sys::ucv_put(retval);
+                    // STATUS_BREAK leaves interrupted callframes and stack slots behind for
+                    // debugger resume; unwind them cleanly so subsequent eval() calls work.
+                    sys::uc_shim_reset_after_break(vm_ptr);
+                    sys::uc_program_put(prog);
                     Err(Error::Break)
                 }
                 _ => {
                     sys::ucv_put(retval);
-                    Err(Error::Exception(Exception::from_vm(vm_ptr)))
+                    let ex = Exception::from_vm(vm_ptr);
+                    sys::uc_program_put(prog);
+                    Err(Error::Exception(ex))
                 }
             }
         }
@@ -643,13 +762,14 @@ impl Vm {
 
     /// Call a rooted callable `ucode` value with the given rooted arguments.
     pub fn call_rooted(&mut self, func: &RootedValue, args: &[&RootedValue]) -> Result<Value<'_>> {
+        let _guard = self.inner.lock();
         assert!(
-            Rc::ptr_eq(&func.vm, &self.inner),
+            vm_rc_ptr_eq(&func.vm, &self.inner),
             "RootedValue belongs to a different Vm instance"
         );
         for a in args {
             assert!(
-                Rc::ptr_eq(&a.vm, &self.inner),
+                vm_rc_ptr_eq(&a.vm, &self.inner),
                 "RootedValue belongs to a different Vm instance"
             );
         }
@@ -685,26 +805,31 @@ impl Vm {
     // Convenience value constructors (immutable `&self`, tied to VM lifetime & identity).
     #[inline]
     pub fn null(&self) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe { Value::from_owned(self.inner.vm_ptr(), ptr::null_mut()) }
     }
 
     #[inline]
     pub fn bool(&self, b: bool) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_boolean_new(b)) }
     }
 
     #[inline]
     pub fn i64(&self, n: i64) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_int64_new(n)) }
     }
 
     #[inline]
     pub fn u64(&self, n: u64) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_uint64_new(n)) }
     }
 
     #[inline]
     pub fn f64(&self, n: f64) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_double_new(n)) }
     }
 
@@ -715,6 +840,7 @@ impl Vm {
 
     #[inline]
     pub fn bytes(&self, b: &[u8]) -> Value<'_> {
+        let _guard = self.inner.lock();
         unsafe {
             Value::from_owned(
                 self.inner.vm_ptr(),
@@ -725,12 +851,14 @@ impl Vm {
 
     #[inline]
     pub fn array(&self) -> Value<'_> {
+        let _guard = self.inner.lock();
         let vm_ptr = self.inner.vm_ptr();
         unsafe { Value::from_owned(vm_ptr, sys::ucv_array_new(vm_ptr)) }
     }
 
     #[inline]
     pub fn object(&self) -> Value<'_> {
+        let _guard = self.inner.lock();
         let vm_ptr = self.inner.vm_ptr();
         unsafe { Value::from_owned(vm_ptr, sys::ucv_object_new(vm_ptr)) }
     }

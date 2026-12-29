@@ -1,12 +1,13 @@
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::rc::Rc;
 
 use ucode_sys as sys;
 
+use crate::sync::{vm_rc_ptr_eq, with_vm_lock, VmRc};
 use crate::vm::VmInner;
 
 /// High-level `ucode` value kind.
@@ -137,18 +138,20 @@ impl<'vm> Value<'vm> {
     /// Return the `ucode` type of this value.
     #[inline]
     pub fn kind(&self) -> ValueType {
-        ValueType::from_raw(unsafe { sys::ucv_type(self.raw) })
+        ValueType::from_raw(unsafe { with_vm_lock(self.vm_ptr, || sys::ucv_type(self.raw)) })
     }
 
     /// Return the `ucode` type name (e.g. `"null"`, `"int"`, `"string"`, `"array"`, `"object"`).
     pub fn type_name(&self) -> &'static str {
         unsafe {
-            let ptr = sys::ucv_typename(self.raw);
-            if ptr.is_null() {
-                "unknown"
-            } else {
-                CStr::from_ptr(ptr).to_str().unwrap_or("unknown")
-            }
+            with_vm_lock(self.vm_ptr, || {
+                let ptr = sys::ucv_typename(self.raw);
+                if ptr.is_null() {
+                    "unknown"
+                } else {
+                    CStr::from_ptr(ptr).to_str().unwrap_or("unknown")
+                }
+            })
         }
     }
 
@@ -281,7 +284,7 @@ impl<'vm> Value<'vm> {
     /// Length of a `UC_ARRAY`, or `None` if not an array.
     pub fn array_len(&self) -> Option<usize> {
         if self.is_array() {
-            Some(unsafe { sys::ucv_array_length(self.raw) })
+            Some(unsafe { with_vm_lock(self.vm_ptr, || sys::ucv_array_length(self.raw)) })
         } else {
             None
         }
@@ -293,12 +296,14 @@ impl<'vm> Value<'vm> {
             return None;
         }
         unsafe {
-            let len = sys::ucv_array_length(self.raw);
-            if index >= len {
-                return None;
-            }
-            let elem = sys::ucv_array_get(self.raw, index);
-            Some(Value::from_borrowed(self.vm_ptr, elem))
+            with_vm_lock(self.vm_ptr, || {
+                let len = sys::ucv_array_length(self.raw);
+                if index >= len {
+                    return None;
+                }
+                let elem = sys::ucv_array_get(self.raw, index);
+                Some(Value::from_borrowed(self.vm_ptr, elem))
+            })
         }
     }
 
@@ -308,17 +313,19 @@ impl<'vm> Value<'vm> {
     /// Panics if `item` belongs to a different [`Vm`](crate::Vm).
     pub fn array_push(&self, item: Value<'vm>) -> bool {
         item.assert_same_vm(self.vm_ptr);
-        if !self.is_array() || unsafe { sys::uc_shim_is_constant(self.raw) } {
-            return false;
-        }
-        let raw_item = item.into_raw();
         unsafe {
-            // ucv_array_push takes ownership of raw_item on mutable UC_ARRAY.
-            // Note: ucv_array_push returns `item` (which is NULL if item was null!),
-            // so we already checked is_array && !is_constant above.
-            sys::ucv_array_push(self.raw, raw_item);
+            with_vm_lock(self.vm_ptr, || {
+                if !self.is_array() || sys::uc_shim_is_constant(self.raw) {
+                    return false;
+                }
+                let raw_item = item.into_raw();
+                // ucv_array_push takes ownership of raw_item on mutable UC_ARRAY.
+                // Note: ucv_array_push returns `item` (which is NULL if item was null!),
+                // so we already checked is_array && !is_constant above.
+                sys::ucv_array_push(self.raw, raw_item);
+                true
+            })
         }
-        true
     }
 
     /// Set element at `index` of a `UC_ARRAY`. Returns `false` if not a mutable array.
@@ -327,21 +334,25 @@ impl<'vm> Value<'vm> {
     /// Panics if `item` belongs to a different [`Vm`](crate::Vm).
     pub fn array_set(&self, index: usize, item: Value<'vm>) -> bool {
         item.assert_same_vm(self.vm_ptr);
-        if !self.is_array() || unsafe { sys::uc_shim_is_constant(self.raw) } {
-            return false;
+        unsafe {
+            with_vm_lock(self.vm_ptr, || {
+                if !self.is_array() || sys::uc_shim_is_constant(self.raw) {
+                    return false;
+                }
+                let raw_item = item.into_raw();
+                let ok = sys::ucv_array_set(self.raw, index, raw_item);
+                if !ok {
+                    sys::ucv_put(raw_item);
+                }
+                ok
+            })
         }
-        let raw_item = item.into_raw();
-        let ok = unsafe { sys::ucv_array_set(self.raw, index, raw_item) };
-        if !ok {
-            unsafe { sys::ucv_put(raw_item) };
-        }
-        ok
     }
 
     /// Number of entries in a `UC_OBJECT`, or `None` if not an object.
     pub fn object_len(&self) -> Option<usize> {
         if self.is_object() {
-            Some(unsafe { sys::ucv_object_length(self.raw) })
+            Some(unsafe { with_vm_lock(self.vm_ptr, || sys::ucv_object_length(self.raw)) })
         } else {
             None
         }
@@ -353,15 +364,18 @@ impl<'vm> Value<'vm> {
             return None;
         }
         unsafe {
-            let key_uv = sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
-            let mut exists = false;
-            let val = sys::ucv_object_lookup(self.raw, key_uv, &mut exists);
-            sys::ucv_put(key_uv);
-            if exists {
-                Some(Value::from_borrowed(self.vm_ptr, val))
-            } else {
-                None
-            }
+            with_vm_lock(self.vm_ptr, || {
+                let key_uv =
+                    sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
+                let mut exists = false;
+                let val = sys::ucv_object_lookup(self.raw, key_uv, &mut exists);
+                sys::ucv_put(key_uv);
+                if exists {
+                    Some(Value::from_borrowed(self.vm_ptr, val))
+                } else {
+                    None
+                }
+            })
         }
     }
 
@@ -372,19 +386,22 @@ impl<'vm> Value<'vm> {
     /// Panics if `value` belongs to a different [`Vm`](crate::Vm).
     pub fn object_set(&self, key: &str, value: Value<'vm>) -> bool {
         value.assert_same_vm(self.vm_ptr);
-        if !self.is_object() {
-            return false;
-        }
         unsafe {
-            let key_uv = sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
-            let val_uv = value.into_raw();
-            // ucv_object_set takes ownership of key_uv and val_uv on success only.
-            let ok = sys::ucv_object_set(self.raw, key_uv, val_uv);
-            if !ok {
-                sys::ucv_put(key_uv);
-                sys::ucv_put(val_uv);
-            }
-            ok
+            with_vm_lock(self.vm_ptr, || {
+                if !self.is_object() {
+                    return false;
+                }
+                let key_uv =
+                    sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
+                let val_uv = value.into_raw();
+                // ucv_object_set takes ownership of key_uv and val_uv on success only.
+                let ok = sys::ucv_object_set(self.raw, key_uv, val_uv);
+                if !ok {
+                    sys::ucv_put(key_uv);
+                    sys::ucv_put(val_uv);
+                }
+                ok
+            })
         }
     }
 
@@ -394,10 +411,13 @@ impl<'vm> Value<'vm> {
             return false;
         }
         unsafe {
-            let key_uv = sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
-            let ok = sys::ucv_object_unset(self.raw, key_uv);
-            sys::ucv_put(key_uv);
-            ok
+            with_vm_lock(self.vm_ptr, || {
+                let key_uv =
+                    sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
+                let ok = sys::ucv_object_unset(self.raw, key_uv);
+                sys::ucv_put(key_uv);
+                ok
+            })
         }
     }
 
@@ -408,16 +428,18 @@ impl<'vm> Value<'vm> {
             return None;
         }
         unsafe {
-            // Box the iterator so its address is stable while linked into `obj->iterators`.
-            let mut iter_box = Box::new(MaybeUninit::<sys::uc_object_iterator_t>::zeroed());
-            let ptr = sys::uc_object_iterator_init(iter_box.as_mut_ptr(), self.raw);
-            if ptr.is_null() {
-                return None;
-            }
-            Some(ObjectIter {
-                iter: iter_box,
-                vm_ptr: self.vm_ptr,
-                _owner: PhantomData,
+            with_vm_lock(self.vm_ptr, || {
+                // Box the iterator so its address is stable while linked into `obj->iterators`.
+                let mut iter_box = Box::new(MaybeUninit::<sys::uc_object_iterator_t>::zeroed());
+                let ptr = sys::uc_object_iterator_init(iter_box.as_mut_ptr(), self.raw);
+                if ptr.is_null() {
+                    return None;
+                }
+                Some(ObjectIter {
+                    iter: iter_box,
+                    vm_ptr: self.vm_ptr,
+                    _owner: PhantomData,
+                })
             })
         }
     }
@@ -425,14 +447,14 @@ impl<'vm> Value<'vm> {
 
 impl Clone for Value<'_> {
     fn clone(&self) -> Self {
-        unsafe { Self::from_borrowed(self.vm_ptr, self.raw) }
+        unsafe { with_vm_lock(self.vm_ptr, || Self::from_borrowed(self.vm_ptr, self.raw)) }
     }
 }
 
 impl Drop for Value<'_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { sys::ucv_put(self.raw) };
+            unsafe { with_vm_lock(self.vm_ptr, || sys::ucv_put(self.raw)) };
         }
     }
 }
@@ -474,16 +496,18 @@ impl<'a, 'vm> Iterator for ObjectIter<'a, 'vm> {
 
     fn next(&mut self) -> Option<Self::Item> {
         unsafe {
-            let mut key: *mut sys::uc_value_t = ptr::null_mut();
-            let mut val: *mut sys::uc_value_t = ptr::null_mut();
-            if sys::uc_object_iterator_next(self.iter.as_mut_ptr(), &mut key, &mut val) {
-                Some((
-                    Value::from_borrowed(self.vm_ptr, key),
-                    Value::from_borrowed(self.vm_ptr, val),
-                ))
-            } else {
-                None
-            }
+            with_vm_lock(self.vm_ptr, || {
+                let mut key: *mut sys::uc_value_t = ptr::null_mut();
+                let mut val: *mut sys::uc_value_t = ptr::null_mut();
+                if sys::uc_object_iterator_next(self.iter.as_mut_ptr(), &mut key, &mut val) {
+                    Some((
+                        Value::from_borrowed(self.vm_ptr, key),
+                        Value::from_borrowed(self.vm_ptr, val),
+                    ))
+                } else {
+                    None
+                }
+            })
         }
     }
 }
@@ -491,7 +515,9 @@ impl<'a, 'vm> Iterator for ObjectIter<'a, 'vm> {
 impl Drop for ObjectIter<'_, '_> {
     fn drop(&mut self) {
         unsafe {
-            sys::uc_object_iterator_finish(self.iter.as_mut_ptr());
+            with_vm_lock(self.vm_ptr, || {
+                sys::uc_object_iterator_finish(self.iter.as_mut_ptr());
+            });
         }
     }
 }
@@ -500,18 +526,34 @@ impl Drop for ObjectIter<'_, '_> {
 ///
 /// Internally, `RootedValue` stores the value in a VM-registry-backed root table so
 /// `ucv_gc(vm)` always marks it (and any cyclic containers reachable from it) as live.
-/// It also holds an `Rc<VmInner>` so the VM cannot be freed before all `RootedValue`s
-/// are dropped.
+/// It also holds a shared reference to `VmInner` so the VM cannot be freed before all
+/// `RootedValue`s are dropped.
+///
+/// Under the `send` feature, `RootedValue` is `Send` (and `!Sync`); without `send`, it is
+/// `!Send` and `!Sync`.
 pub struct RootedValue {
-    pub(crate) vm: Rc<VmInner>,
+    pub(crate) vm: VmRc<VmInner>,
     pub(crate) slot: usize,
     pub(crate) raw: *mut sys::uc_value_t,
+    // Cell<()> is Send + !Sync, ensuring RootedValue is always !Sync even when `send` is enabled.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
+// SAFETY: Under `feature = "send"`, all operations touching `uc_vm_t` or `raw` (clone, drop,
+// kind, as_value, insert_root, remove_root) serialize through `VmInner`'s `ReentrantMutex`,
+// and all closures/UserData stored in the VM satisfy `Send`.
+#[cfg(feature = "send")]
+unsafe impl Send for RootedValue {}
+
 impl RootedValue {
-    pub(crate) fn new(vm: Rc<VmInner>, raw: *mut sys::uc_value_t) -> Self {
+    pub(crate) fn new(vm: VmRc<VmInner>, raw: *mut sys::uc_value_t) -> Self {
         let slot = vm.insert_root(raw);
-        Self { vm, slot, raw }
+        Self {
+            vm,
+            slot,
+            raw,
+            _not_sync: PhantomData,
+        }
     }
 
     /// Borrow this rooted value as a [`Value<'vm>`] tied to `vm`.
@@ -520,21 +562,23 @@ impl RootedValue {
     /// Panics if `self` belongs to a different [`Vm`](crate::Vm) instance.
     pub fn as_value<'vm>(&self, vm: &'vm crate::Vm) -> Value<'vm> {
         assert!(
-            Rc::ptr_eq(&self.vm, &vm.inner),
+            vm_rc_ptr_eq(&self.vm, &vm.inner),
             "RootedValue belongs to a different Vm instance"
         );
+        let _guard = self.vm.lock();
         unsafe { Value::from_borrowed(vm.inner.vm_ptr(), self.raw) }
     }
 
     /// Return the `ucode` type of this rooted value.
     pub fn kind(&self) -> ValueType {
+        let _guard = self.vm.lock();
         ValueType::from_raw(unsafe { sys::ucv_type(self.raw) })
     }
 }
 
 impl Clone for RootedValue {
     fn clone(&self) -> Self {
-        Self::new(Rc::clone(&self.vm), self.raw)
+        Self::new(VmRc::clone(&self.vm), self.raw)
     }
 }
 

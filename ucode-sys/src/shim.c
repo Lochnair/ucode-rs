@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <unistd.h>
 #include <ucode/ucode.h>
 
 bool uc_shim_is_u64(uc_value_t *uv) {
@@ -62,4 +63,46 @@ void uc_shim_search_path_add(uc_search_path_t *search_path, const char *path) {
 
 void uc_shim_search_path_free(uc_search_path_t *search_path) {
     uc_search_path_free(search_path);
+}
+
+void uc_shim_reset_after_break(uc_vm_t *vm) {
+    if (!vm)
+        return;
+
+    /* Close any open upvalues so escaping closures don't point into cleared stack slots. */
+    while (vm->open_upvals) {
+        uc_upvalref_t *ref = vm->open_upvals;
+        vm->open_upvals = ref->next;
+        if (!ref->closed && ref->slot < vm->stack.count) {
+            ref->value = ucv_get(vm->stack.entries[ref->slot]);
+            ref->closed = true;
+        }
+        ucv_put(&ref->header);
+    }
+
+    /* Release all interrupted callframes. */
+    while (vm->callframes.count > 0) {
+        vm->callframes.count--;
+        uc_callframe_t *frame = &vm->callframes.entries[vm->callframes.count];
+        if (frame->closure)
+            ucv_put(&frame->closure->header);
+        if (frame->cfunction)
+            ucv_put(&frame->cfunction->header);
+        ucv_put(frame->ctx);
+        memset(frame, 0, sizeof(*frame));
+    }
+
+    /* Release all remaining stack entries. */
+    while (vm->stack.count > 0) {
+        vm->stack.count--;
+        ucv_put(vm->stack.entries[vm->stack.count]);
+        vm->stack.entries[vm->stack.count] = NULL;
+    }
+
+    /* Clear break flag and drain non-blocking break notify pipe. */
+    vm->break_requested = false;
+    if (vm->break_notifyfd[0] >= 0) {
+        char drain[64];
+        while (read(vm->break_notifyfd[0], drain, sizeof(drain)) > 0) {}
+    }
 }
