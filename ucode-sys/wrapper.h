@@ -22,3 +22,4 @@ void uc_shim_raise_exception(uc_vm_t *vm, uc_exception_type_t type, const char *
 void uc_shim_search_path_add(uc_search_path_t *search_path, const char *path);
 void uc_shim_search_path_free(uc_search_path_t *search_path);
 void uc_shim_reset_after_break(uc_vm_t *vm);
+void uc_shim_reset_frames_to_depth(uc_vm_t *vm, size_t target_frames, size_t target_stack);

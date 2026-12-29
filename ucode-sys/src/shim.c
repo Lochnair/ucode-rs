@@ -65,23 +65,28 @@ void uc_shim_search_path_free(uc_search_path_t *search_path) {
     uc_search_path_free(search_path);
 }
 
-void uc_shim_reset_after_break(uc_vm_t *vm) {
+void uc_shim_reset_frames_to_depth(uc_vm_t *vm, size_t target_frames, size_t target_stack) {
     if (!vm)
         return;
 
-    /* Close any open upvalues so escaping closures don't point into cleared stack slots. */
-    while (vm->open_upvals) {
-        uc_upvalref_t *ref = vm->open_upvals;
-        vm->open_upvals = ref->next;
-        if (!ref->closed && ref->slot < vm->stack.count) {
-            ref->value = ucv_get(vm->stack.entries[ref->slot]);
-            ref->closed = true;
+    /* Close any open upvalues referencing stack slots >= target_stack. */
+    uc_upvalref_t **pp = &vm->open_upvals;
+    while (*pp) {
+        uc_upvalref_t *ref = *pp;
+        if (ref->slot >= target_stack) {
+            *pp = ref->next;
+            if (!ref->closed && ref->slot < vm->stack.count) {
+                ref->value = ucv_get(vm->stack.entries[ref->slot]);
+                ref->closed = true;
+            }
+            ucv_put(&ref->header);
+        } else {
+            pp = &ref->next;
         }
-        ucv_put(&ref->header);
     }
 
-    /* Release all interrupted callframes. */
-    while (vm->callframes.count > 0) {
+    /* Release interrupted callframes above target_frames. */
+    while (vm->callframes.count > target_frames) {
         vm->callframes.count--;
         uc_callframe_t *frame = &vm->callframes.entries[vm->callframes.count];
         if (frame->closure)
@@ -92,8 +97,8 @@ void uc_shim_reset_after_break(uc_vm_t *vm) {
         memset(frame, 0, sizeof(*frame));
     }
 
-    /* Release all remaining stack entries. */
-    while (vm->stack.count > 0) {
+    /* Release stack entries above target_stack. */
+    while (vm->stack.count > target_stack) {
         vm->stack.count--;
         ucv_put(vm->stack.entries[vm->stack.count]);
         vm->stack.entries[vm->stack.count] = NULL;
@@ -105,4 +110,8 @@ void uc_shim_reset_after_break(uc_vm_t *vm) {
         char drain[64];
         while (read(vm->break_notifyfd[0], drain, sizeof(drain)) > 0) {}
     }
+}
+
+void uc_shim_reset_after_break(uc_vm_t *vm) {
+    uc_shim_reset_frames_to_depth(vm, 0, 0);
 }

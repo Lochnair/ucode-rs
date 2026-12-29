@@ -83,8 +83,23 @@ pub(crate) fn format_panic_payload(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-/// Raise a Rust [`Error`] as a `ucode` exception on `vm_ptr`.
+/// Raise a Rust [`Error`] as a `ucode` exception (or break/exit signal) on `vm_ptr`.
 pub(crate) unsafe fn raise_error_on_vm(vm_ptr: *mut sys::uc_vm_t, err: &Error) {
+    match err {
+        Error::Break => {
+            // Re-arm break_requested so the outer uc_vm_execute_chunk exits with STATUS_BREAK
+            // instead of turning Break into a Runtime exception.
+            (*vm_ptr).break_requested = true;
+            return;
+        }
+        Error::Exit(code) => {
+            (*vm_ptr).arg.s32 = *code;
+            sys::uc_shim_raise_exception(vm_ptr, sys::EXCEPTION_EXIT, c"".as_ptr());
+            return;
+        }
+        _ => {}
+    }
+
     let kind = err.exception_type_raw();
     let msg = match err {
         Error::Exception(ex) => ex.message.as_str(),
@@ -169,6 +184,7 @@ impl Vm {
             let proto = sys::ucv_object_new(vm_ptr);
             let call_fn = sys::ucv_cfunction_new(c"__call__".as_ptr(), Some(closure_trampoline));
             sys::ucv_object_add(proto, c"__call__".as_ptr(), call_fn);
+            sys::uc_shim_set_constant(proto, true);
             // RUST_CLOSURE_TYPE is a &'static CStr, so its pointer outlives the VM.
             sys::ucv_resource_type_add(
                 vm_ptr,

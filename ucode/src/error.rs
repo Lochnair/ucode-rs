@@ -240,6 +240,7 @@ impl Error {
                 ExceptionType::Exit => sys::EXCEPTION_EXIT,
                 ExceptionType::Unknown(_) => sys::EXCEPTION_RUNTIME,
             },
+            Self::Exit(_) => sys::EXCEPTION_EXIT,
             Self::NotCallable(_) => sys::EXCEPTION_TYPE,
             _ => sys::EXCEPTION_RUNTIME,
         }

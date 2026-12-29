@@ -259,6 +259,8 @@ impl Vm {
                 );
                 sys::ucv_object_add(proto, cname.as_ptr(), cfn);
             }
+            // Freeze the prototype so hostile scripts cannot mutate or delete methods.
+            sys::uc_shim_set_constant(proto, true);
 
             // Store the MethodTable<T> in the VM registry as a resource with a per-type
             // resource type name so each T gets its exact `method_table_free::<T>` destructor.

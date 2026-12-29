@@ -477,6 +477,9 @@ impl<'vm> Context<'vm> {
                 "RootedValue belongs to a different Vm instance"
             );
         }
+        if args.len() > u16::MAX as usize {
+            return Err(Error::runtime("too many arguments (max 65535)"));
+        }
         unsafe {
             if !sys::uc_shim_is_callable(func.raw) {
                 let tn = sys::ucv_typename(func.raw);
@@ -487,6 +490,8 @@ impl<'vm> Context<'vm> {
                 };
                 return Err(Error::NotCallable(name));
             }
+            let depth_before = (*self.vm_ptr).callframes.count;
+            let stack_before = (*self.vm_ptr).stack.count;
             sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(func.raw));
             for a in args {
                 sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(a.raw));
@@ -498,6 +503,12 @@ impl<'vm> Context<'vm> {
                     return Err(Error::Exit(code));
                 }
                 return Err(Error::Exception(Exception::from_vm(self.vm_ptr)));
+            }
+            // `uc_vm_call` discards `STATUS_BREAK` from `uc_vm_execute_chunk` and leaves
+            // interrupted frames on `vm->callframes`. Detect and unwind them cleanly!
+            if (*self.vm_ptr).callframes.count > depth_before {
+                sys::uc_shim_reset_frames_to_depth(self.vm_ptr, depth_before, stack_before);
+                return Err(Error::Break);
             }
             let ret = sys::uc_vm_stack_pop(self.vm_ptr);
             Ok(Value::from_owned(self.vm_ptr, ret))
@@ -774,6 +785,10 @@ impl Vm {
             );
         }
 
+        if args.len() > u16::MAX as usize {
+            return Err(Error::runtime("too many arguments (max 65535)"));
+        }
+
         let vm_ptr = self.inner.vm_ptr();
         unsafe {
             if !sys::uc_shim_is_callable(func.raw) {
@@ -785,6 +800,8 @@ impl Vm {
                 };
                 return Err(Error::NotCallable(name));
             }
+            let depth_before = (*vm_ptr).callframes.count;
+            let stack_before = (*vm_ptr).stack.count;
             sys::uc_vm_stack_push(vm_ptr, sys::ucv_get(func.raw));
             for a in args {
                 sys::uc_vm_stack_push(vm_ptr, sys::ucv_get(a.raw));
@@ -796,6 +813,12 @@ impl Vm {
                     return Err(Error::Exit(code));
                 }
                 return Err(Error::Exception(Exception::from_vm(vm_ptr)));
+            }
+            // `uc_vm_call` discards `STATUS_BREAK` from `uc_vm_execute_chunk` and leaves
+            // interrupted frames on `vm->callframes`. Detect and unwind them cleanly!
+            if (*vm_ptr).callframes.count > depth_before {
+                sys::uc_shim_reset_frames_to_depth(vm_ptr, depth_before, stack_before);
+                return Err(Error::Break);
             }
             let ret = sys::uc_vm_stack_pop(vm_ptr);
             Ok(Value::from_owned(vm_ptr, ret))
