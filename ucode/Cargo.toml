@@ -1,0 +1,19 @@
+[package]
+name = "ucode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe, idiomatic Rust wrapper for OpenWrt's libucode"
+
+[features]
+default = []
+vendored = ["ucode-sys/vendored"]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+ucode-sys = { path = "../ucode-sys" }
+
+[dev-dependencies]
+serde_bytes = "0.11"
