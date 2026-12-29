@@ -15,7 +15,7 @@ use crate::vm::{Context, Vm};
 pub(crate) const RUST_CLOSURE_TYPE: &CStr = c"__ucode_rs_closure__";
 
 pub(crate) type CallbackFn<'a> =
-    Box<dyn for<'vm> FnMut(&Context<'vm>, &[Value<'vm>]) -> Result<Value<'vm>> + 'a>;
+    Box<dyn for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'a>;
 
 struct ClosureBox {
     inner: RefCell<CallbackFn<'static>>,
@@ -87,21 +87,23 @@ unsafe extern "C" fn closure_trampoline(
     let closure_box = &*(data as *const ClosureBox);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let ctx = Context::from_raw(vm_ptr);
+        let mut ctx = Context::from_raw(vm_ptr);
         let mut args = Vec::with_capacity(nargs);
         for i in 0..nargs {
             let raw_arg = sys::uc_shim_fn_arg(vm_ptr, nargs, i);
-            args.push(Value::from_borrowed(raw_arg));
+            args.push(Value::from_borrowed(vm_ptr, raw_arg));
         }
 
         let Ok(mut f) = closure_box.inner.try_borrow_mut() else {
             return Err(Error::runtime("re-entrant call to Rust closure"));
         };
-        f(&ctx, &args)
+        let val = f(&mut ctx, &args)?;
+        val.assert_same_vm(vm_ptr);
+        Ok(val.into_raw())
     }));
 
     match outcome {
-        Ok(Ok(val)) => val.into_raw(),
+        Ok(Ok(raw)) => raw,
         Ok(Err(err)) => {
             raise_error_on_vm(vm_ptr, &err);
             ptr::null_mut()
@@ -151,7 +153,7 @@ impl Vm {
                 drop(Box::from_raw(raw_data as *mut ClosureBox));
                 panic!("failed to create Rust closure resource");
             }
-            Value::from_owned(res)
+            Value::from_owned(self.inner.vm_ptr(), res)
         }
     }
 
@@ -162,7 +164,7 @@ impl Vm {
     /// bytecode overhead.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'vm> Fn(&Context<'vm>, &[Value<'vm>]) -> Result<Value<'vm>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
@@ -173,7 +175,7 @@ impl Vm {
     /// and converted into a `ucode` runtime exception rather than causing aliased `&mut` UB.
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'vm> FnMut(&Context<'vm>, &[Value<'vm>]) -> Result<Value<'vm>> + 'static,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
@@ -210,7 +212,7 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// Wrap a non-`'static` `Fn` closure borrowing `'env` as a callable `ucode` value.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'cb> Fn(&Context<'cb>, &[Value<'cb>]) -> Result<Value<'cb>> + 'env,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'env,
     {
         self.create_function_mut(f)
     }
@@ -221,7 +223,7 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// returns, it raises a `ucode` runtime exception (`"scoped Rust callback called after scope expired"`).
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'cb> FnMut(&Context<'cb>, &[Value<'cb>]) -> Result<Value<'cb>> + 'env,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'env,
     {
         let boxed: CallbackFn<'env> = Box::new(f);
         // SAFETY: We erase `'env` to `'static` only to store the closure inside an Rc slot
@@ -293,9 +295,13 @@ impl<'vm, 'env> Scope<'vm, 'env> {
 
 impl Drop for Scope<'_, '_> {
     fn drop(&mut self) {
-        for slot in self.slots.get_mut().drain(..) {
-            if let Ok(mut guard) = slot.try_borrow_mut() {
-                *guard = None;
+        // Drain in reverse (LIFO) order and guarantee every slot is cleared before `'env` ends.
+        // If a slot were somehow still borrowed, abort cleanly rather than allowing a `'env`
+        // borrow to escape its lifetime.
+        for slot in self.slots.get_mut().drain(..).rev() {
+            match slot.try_borrow_mut() {
+                Ok(mut guard) => *guard = None,
+                Err(_) => std::process::abort(),
             }
         }
     }

@@ -29,8 +29,14 @@ pub trait UserData: Sized + 'static {
 }
 
 enum MethodKind<T> {
-    Immutable(Box<dyn for<'vm> Fn(&Context<'vm>, &T, &[Value<'vm>]) -> Result<Value<'vm>>>),
-    Mutable(Box<dyn for<'vm> Fn(&Context<'vm>, &mut T, &[Value<'vm>]) -> Result<Value<'vm>>>),
+    Immutable(
+        Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T, &[Value<'ctx>]) -> Result<Value<'ctx>>>,
+    ),
+    Mutable(
+        Box<
+            dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T, &[Value<'ctx>]) -> Result<Value<'ctx>>,
+        >,
+    ),
 }
 
 /// Builder for registering methods on a [`UserData`] type.
@@ -48,9 +54,11 @@ impl<T> UserDataMethods<T> {
     /// Register a method that borrows `&T` immutably.
     pub fn add_method<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'vm> Fn(&Context<'vm>, &T, &[Value<'vm>]) -> Result<Value<'vm>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &T, &[Value<'ctx>]) -> Result<Value<'ctx>>
+            + 'static,
     {
-        self.methods.insert(name.into(), MethodKind::Immutable(Box::new(f)));
+        self.methods
+            .insert(name.into(), MethodKind::Immutable(Box::new(f)));
     }
 
     /// Register a method that borrows `&mut T` mutably.
@@ -59,9 +67,11 @@ impl<T> UserDataMethods<T> {
     /// converted into a `ucode` runtime exception.
     pub fn add_method_mut<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'vm> Fn(&Context<'vm>, &mut T, &[Value<'vm>]) -> Result<Value<'vm>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &mut T, &[Value<'ctx>]) -> Result<Value<'ctx>>
+            + 'static,
     {
-        self.methods.insert(name.into(), MethodKind::Mutable(Box::new(f)));
+        self.methods
+            .insert(name.into(), MethodKind::Mutable(Box::new(f)));
     }
 }
 
@@ -111,7 +121,7 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
     vm_ptr: *mut sys::uc_vm_t,
     nargs: usize,
 ) -> *mut sys::uc_value_t {
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Value<'_>> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<*mut sys::uc_value_t> {
         let method_name_ptr = sys::uc_shim_fn_name(vm_ptr);
         if method_name_ptr.is_null() {
             return Err(Error::runtime("missing method name in callframe"));
@@ -163,21 +173,21 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
             Error::runtime(format!("unknown method `{method_name}` on `{type_name}`"))
         })?;
 
-        let ctx = Context::from_raw(vm_ptr);
+        let mut ctx = Context::from_raw(vm_ptr);
         let mut args = Vec::with_capacity(nargs);
         for i in 0..nargs {
             let raw_arg = sys::uc_shim_fn_arg(vm_ptr, nargs, i);
-            args.push(Value::from_borrowed(raw_arg));
+            args.push(Value::from_borrowed(vm_ptr, raw_arg));
         }
 
-        match method {
+        let val = match method {
             MethodKind::Immutable(f) => {
                 let borrowed = ud_box.data.try_borrow().map_err(|_| {
                     Error::runtime(format!(
                         "cannot immutably borrow `{type_name}`: already mutably borrowed"
                     ))
                 })?;
-                f(&ctx, &*borrowed, &args)
+                f(&mut ctx, &*borrowed, &args)?
             }
             MethodKind::Mutable(f) => {
                 let mut borrowed = ud_box.data.try_borrow_mut().map_err(|_| {
@@ -185,13 +195,15 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
                         "cannot mutably borrow `{type_name}`: already borrowed (re-entrant call)"
                     ))
                 })?;
-                f(&ctx, &mut *borrowed, &args)
+                f(&mut ctx, &mut *borrowed, &args)?
             }
-        }
+        };
+        val.assert_same_vm(vm_ptr);
+        Ok(val.into_raw())
     }));
 
     match outcome {
-        Ok(Ok(val)) => val.into_raw(),
+        Ok(Ok(raw)) => raw,
         Ok(Err(err)) => {
             raise_error_on_vm(vm_ptr, &err);
             ptr::null_mut()
@@ -208,12 +220,25 @@ impl Vm {
     /// Ensure a [`UserData`] type and its methods are registered on this VM.
     fn ensure_userdata_type<T: UserData>(&self) -> Result<*const libc::c_char> {
         let type_name = T::type_name();
+        let type_id = TypeId::of::<T>();
+
+        if let Some(existing) = self.inner.lookup_userdata_type(type_name) {
+            if existing == type_id {
+                return self.inner.intern_restype_name(type_name);
+            }
+            return Err(Error::Conversion(format!(
+                "UserData type name `{type_name}` is already registered for a different Rust type"
+            )));
+        }
+
         let interned_name = self.inner.intern_restype_name(type_name)?;
         let vm_ptr = self.inner.vm_ptr();
 
         unsafe {
             if !sys::ucv_resource_type_lookup(vm_ptr, interned_name).is_null() {
-                return Ok(interned_name);
+                return Err(Error::Conversion(format!(
+                    "resource type name `{type_name}` is already registered in this VM"
+                )));
             }
 
             let mut builder = UserDataMethods::<T>::new();
@@ -244,7 +269,7 @@ impl Vm {
             );
 
             let table = Box::new(MethodTable {
-                type_id: TypeId::of::<T>(),
+                type_id,
                 methods: builder.methods,
             });
             let table_raw = Box::into_raw(table) as *mut libc::c_void;
@@ -260,6 +285,7 @@ impl Vm {
             );
         }
 
+        self.inner.record_userdata_type(type_name, type_id);
         Ok(interned_name)
     }
 
@@ -280,7 +306,7 @@ impl Vm {
                     T::type_name()
                 )));
             }
-            Ok(Value::from_owned(res))
+            Ok(Value::from_owned(self.inner.vm_ptr(), res))
         }
     }
 }

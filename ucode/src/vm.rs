@@ -1,4 +1,6 @@
+use std::any::TypeId;
 use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -58,6 +60,9 @@ pub(crate) struct VmInner {
     /// `ucv_resource_type_add` stores the raw `const char *` name pointer without copying.
     /// We keep all registered `CString`s alive here until after `uc_vm_free`.
     restype_names: RefCell<Vec<CString>>,
+    /// Maps registered `UserData::type_name()` -> Rust `TypeId` to prevent colliding
+    /// resource types from reusing another type's destructor (`userdata_free::<A>`).
+    userdata_types: RefCell<HashMap<String, TypeId>>,
     closure_type_registered: Cell<bool>,
 }
 
@@ -118,6 +123,7 @@ impl VmInner {
             root_free_slots: RefCell::new(Vec::new()),
             root_next_slot: Cell::new(0),
             restype_names: RefCell::new(Vec::new()),
+            userdata_types: RefCell::new(HashMap::new()),
             closure_type_registered: Cell::new(false),
         }
     }
@@ -179,6 +185,16 @@ impl VmInner {
         Ok(ptr)
     }
 
+    pub(crate) fn lookup_userdata_type(&self, name: &str) -> Option<TypeId> {
+        self.userdata_types.borrow().get(name).copied()
+    }
+
+    pub(crate) fn record_userdata_type(&self, name: &str, type_id: TypeId) {
+        self.userdata_types
+            .borrow_mut()
+            .insert(name.to_string(), type_id);
+    }
+
     pub(crate) fn is_closure_type_registered(&self) -> bool {
         self.closure_type_registered.get()
     }
@@ -200,13 +216,17 @@ impl Drop for VmInner {
     }
 }
 
-/// A lightweight, non-owning handle to an active `uc_vm_t` used inside Rust callbacks
-/// and for value construction.
+/// An exclusive handle to an active `uc_vm_t` used inside Rust callbacks and from
+/// [`Vm::ctx`].
+///
+/// Value-constructing methods borrow `&self`, while [`Context::call`] requires `&mut self`.
+/// This guarantees at compile time that no unrooted [`Value`] created from `Context` can
+/// survive across a `ucode` call or garbage collection cycle.
 ///
 /// `!Send` and `!Sync`.
 pub struct Context<'vm> {
     pub(crate) vm_ptr: *mut sys::uc_vm_t,
-    pub(crate) _marker: PhantomData<(&'vm (), *const ())>,
+    pub(crate) _marker: PhantomData<(&'vm mut (), *const ())>,
 }
 
 impl<'vm> Context<'vm> {
@@ -219,67 +239,67 @@ impl<'vm> Context<'vm> {
     }
 
     #[inline]
-    pub fn null(&self) -> Value<'vm> {
-        unsafe { Value::from_owned(ptr::null_mut()) }
+    pub fn null(&self) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, ptr::null_mut()) }
     }
 
     #[inline]
-    pub fn bool(&self, b: bool) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_boolean_new(b)) }
+    pub fn bool(&self, b: bool) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_boolean_new(b)) }
     }
 
     #[inline]
-    pub fn i64(&self, n: i64) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_int64_new(n)) }
+    pub fn i64(&self, n: i64) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_int64_new(n)) }
     }
 
     #[inline]
-    pub fn u64(&self, n: u64) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_uint64_new(n)) }
+    pub fn u64(&self, n: u64) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_uint64_new(n)) }
     }
 
     #[inline]
-    pub fn f64(&self, n: f64) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_double_new(n)) }
+    pub fn f64(&self, n: f64) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_double_new(n)) }
     }
 
     #[inline]
-    pub fn string(&self, s: &str) -> Value<'vm> {
+    pub fn string(&self, s: &str) -> Value<'_> {
         self.bytes(s.as_bytes())
     }
 
     #[inline]
-    pub fn bytes(&self, b: &[u8]) -> Value<'vm> {
+    pub fn bytes(&self, b: &[u8]) -> Value<'_> {
         unsafe {
-            Value::from_owned(sys::ucv_string_new_length(
-                b.as_ptr() as *const libc::c_char,
-                b.len(),
-            ))
+            Value::from_owned(
+                self.vm_ptr,
+                sys::ucv_string_new_length(b.as_ptr() as *const libc::c_char, b.len()),
+            )
         }
     }
 
     #[inline]
-    pub fn array(&self) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_array_new(self.vm_ptr)) }
+    pub fn array(&self) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_array_new(self.vm_ptr)) }
     }
 
     #[inline]
-    pub fn array_with_capacity(&self, len: usize) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_array_new_length(self.vm_ptr, len)) }
+    pub fn array_with_capacity(&self, len: usize) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_array_new_length(self.vm_ptr, len)) }
     }
 
     #[inline]
-    pub fn object(&self) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_object_new(self.vm_ptr)) }
+    pub fn object(&self) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_object_new(self.vm_ptr)) }
     }
 
     #[inline]
-    pub fn object_with_capacity(&self, size: usize) -> Value<'vm> {
-        unsafe { Value::from_owned(sys::ucv_object_new_size(self.vm_ptr, size)) }
+    pub fn object_with_capacity(&self, size: usize) -> Value<'_> {
+        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_object_new_size(self.vm_ptr, size)) }
     }
 
     /// Serialize a Rust value directly into a `ucode` [`Value`].
-    pub fn to_value<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<Value<'vm>> {
+    pub fn to_value<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<Value<'_>> {
         crate::serde_impl::to_value(self, value)
     }
 
@@ -289,12 +309,23 @@ impl<'vm> Context<'vm> {
     }
 
     /// Borrow the global scope object.
-    pub fn globals(&self) -> Value<'vm> {
-        unsafe { Value::from_borrowed(sys::uc_vm_scope_get(self.vm_ptr)) }
+    pub fn globals(&self) -> Value<'_> {
+        unsafe { Value::from_borrowed(self.vm_ptr, sys::uc_vm_scope_get(self.vm_ptr)) }
     }
 
     /// Invoke a callable `ucode` value with the given arguments.
-    pub fn call(&self, func: &Value<'_>, args: &[Value<'_>]) -> Result<Value<'vm>> {
+    ///
+    /// Requires `&mut self` so unrooted [`Value`] handles created from this `Context` cannot
+    /// be held across a call or GC cycle. Callback `args` remain valid because `libucode`
+    /// roots all callframe arguments on `vm->stack` for the duration of the native call.
+    ///
+    /// # Panics
+    /// Panics if `func` or any element of `args` belongs to a different [`Vm`].
+    pub fn call(&mut self, func: &Value<'_>, args: &[Value<'_>]) -> Result<Value<'_>> {
+        func.assert_same_vm(self.vm_ptr);
+        for arg in args {
+            arg.assert_same_vm(self.vm_ptr);
+        }
         if !func.is_callable() {
             return Err(Error::NotCallable(func.type_name().to_string()));
         }
@@ -312,7 +343,7 @@ impl<'vm> Context<'vm> {
                 return Err(Error::Exception(Exception::from_vm(self.vm_ptr)));
             }
             let ret = sys::uc_vm_stack_pop(self.vm_ptr);
-            Ok(Value::from_owned(ret))
+            Ok(Value::from_owned(self.vm_ptr, ret))
         }
     }
 }
@@ -339,7 +370,7 @@ impl Vm {
 
     /// Serialize a Rust value directly into a `ucode` [`Value`].
     pub fn to_value<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<Value<'_>> {
-        self.ctx().to_value(value)
+        crate::serde_impl::to_value_raw(self.inner.vm_ptr(), value)
     }
 
     /// Deserialize a Rust value directly from a `ucode` [`Value`].
@@ -356,14 +387,20 @@ impl Vm {
         crate::serde_impl::from_value_with_max_depth(value, max_depth)
     }
 
-    /// Obtain a [`Context`] for constructing `ucode` values on this VM.
+    /// Obtain an exclusive [`Context`] for executing calls or constructing values on this VM.
+    ///
+    /// Takes `&mut self` so no unrooted [`Value<'vm>`] can be held across [`Context::call`].
     #[inline]
-    pub fn ctx(&self) -> Context<'_> {
+    pub fn ctx(&mut self) -> Context<'_> {
         unsafe { Context::from_raw(self.inner.vm_ptr()) }
     }
 
     /// Root a short-lived [`Value`] so it survives garbage collection and VM execution.
+    ///
+    /// # Panics
+    /// Panics if `value` belongs to a different [`Vm`].
     pub fn root(&self, value: &Value<'_>) -> RootedValue {
+        value.assert_same_vm(self.inner.vm_ptr());
         RootedValue::new(Rc::clone(&self.inner), value.as_raw())
     }
 
@@ -388,11 +425,16 @@ impl Vm {
 
     /// Return the global scope object (`global`).
     pub fn globals(&self) -> Value<'_> {
-        self.ctx().globals()
+        let vm_ptr = self.inner.vm_ptr();
+        unsafe { Value::from_borrowed(vm_ptr, sys::uc_vm_scope_get(vm_ptr)) }
     }
 
     /// Set a global variable by name.
+    ///
+    /// # Panics
+    /// Panics if `value` belongs to a different [`Vm`].
     pub fn set_global(&self, name: &str, value: Value<'_>) -> bool {
+        value.assert_same_vm(self.inner.vm_ptr());
         self.globals().object_set(name, value)
     }
 
@@ -490,7 +532,7 @@ impl Vm {
             sys::uc_program_put(prog);
 
             match status {
-                sys::STATUS_OK => Ok(Value::from_owned(retval)),
+                sys::STATUS_OK => Ok(Value::from_owned(vm_ptr, retval)),
                 sys::STATUS_EXIT => {
                     let code = if !retval.is_null() && sys::ucv_type(retval) == sys::UC_INTEGER {
                         let c = sys::ucv_int64_get(retval) as i32;
@@ -551,54 +593,61 @@ impl Vm {
                 return Err(Error::Exception(Exception::from_vm(vm_ptr)));
             }
             let ret = sys::uc_vm_stack_pop(vm_ptr);
-            Ok(Value::from_owned(ret))
+            Ok(Value::from_owned(vm_ptr, ret))
         }
     }
 
-    // Convenience value constructors forwarding to Context.
+    // Convenience value constructors (immutable `&self`, tied to VM lifetime & identity).
     #[inline]
     pub fn null(&self) -> Value<'_> {
-        self.ctx().null()
+        unsafe { Value::from_owned(self.inner.vm_ptr(), ptr::null_mut()) }
     }
 
     #[inline]
     pub fn bool(&self, b: bool) -> Value<'_> {
-        self.ctx().bool(b)
+        unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_boolean_new(b)) }
     }
 
     #[inline]
     pub fn i64(&self, n: i64) -> Value<'_> {
-        self.ctx().i64(n)
+        unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_int64_new(n)) }
     }
 
     #[inline]
     pub fn u64(&self, n: u64) -> Value<'_> {
-        self.ctx().u64(n)
+        unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_uint64_new(n)) }
     }
 
     #[inline]
     pub fn f64(&self, n: f64) -> Value<'_> {
-        self.ctx().f64(n)
+        unsafe { Value::from_owned(self.inner.vm_ptr(), sys::ucv_double_new(n)) }
     }
 
     #[inline]
     pub fn string(&self, s: &str) -> Value<'_> {
-        self.ctx().string(s)
+        self.bytes(s.as_bytes())
     }
 
     #[inline]
     pub fn bytes(&self, b: &[u8]) -> Value<'_> {
-        self.ctx().bytes(b)
+        unsafe {
+            Value::from_owned(
+                self.inner.vm_ptr(),
+                sys::ucv_string_new_length(b.as_ptr() as *const libc::c_char, b.len()),
+            )
+        }
     }
 
     #[inline]
     pub fn array(&self) -> Value<'_> {
-        self.ctx().array()
+        let vm_ptr = self.inner.vm_ptr();
+        unsafe { Value::from_owned(vm_ptr, sys::ucv_array_new(vm_ptr)) }
     }
 
     #[inline]
     pub fn object(&self) -> Value<'_> {
-        self.ctx().object()
+        let vm_ptr = self.inner.vm_ptr();
+        unsafe { Value::from_owned(vm_ptr, sys::ucv_object_new(vm_ptr)) }
     }
 }
 

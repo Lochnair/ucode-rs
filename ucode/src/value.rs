@@ -61,6 +61,8 @@ impl ValueType {
 /// `!Send` and `!Sync` because `uc_vm_t` is strictly single-threaded.
 pub struct Value<'vm> {
     pub(crate) raw: *mut sys::uc_value_t,
+    /// Owning VM identity pointer used to reject cross-VM value mixing at runtime.
+    pub(crate) vm_ptr: *const sys::uc_vm_t,
     // PhantomData<*const ()> guarantees !Send + !Sync; &'vm () ties lifetime to VM borrow.
     pub(crate) _marker: PhantomData<(&'vm (), *const ())>,
 }
@@ -70,11 +72,12 @@ impl<'vm> Value<'vm> {
     ///
     /// # Safety
     /// `raw` must be either `NULL` (representing `ucode` `null`) or a valid `uc_value_t *`
-    /// whose ownership is transferred to this `Value`.
+    /// belonging to `vm_ptr`, whose ownership is transferred to this `Value`.
     #[inline]
-    pub(crate) unsafe fn from_owned(raw: *mut sys::uc_value_t) -> Self {
+    pub(crate) unsafe fn from_owned(vm_ptr: *const sys::uc_vm_t, raw: *mut sys::uc_value_t) -> Self {
         Self {
             raw,
+            vm_ptr,
             _marker: PhantomData,
         }
     }
@@ -82,13 +85,26 @@ impl<'vm> Value<'vm> {
     /// Wrap a borrowed `uc_value_t *`, incrementing its refcount with `ucv_get`.
     ///
     /// # Safety
-    /// `raw` must be either `NULL` or a valid `uc_value_t *`.
+    /// `raw` must be either `NULL` or a valid `uc_value_t *` belonging to `vm_ptr`.
     #[inline]
-    pub(crate) unsafe fn from_borrowed(raw: *mut sys::uc_value_t) -> Self {
+    pub(crate) unsafe fn from_borrowed(
+        vm_ptr: *const sys::uc_vm_t,
+        raw: *mut sys::uc_value_t,
+    ) -> Self {
         Self {
             raw: sys::ucv_get(raw),
+            vm_ptr,
             _marker: PhantomData,
         }
+    }
+
+    /// Assert that this `Value` belongs to `expected_vm`.
+    #[inline]
+    pub(crate) fn assert_same_vm(&self, expected_vm: *const sys::uc_vm_t) {
+        assert_eq!(
+            self.vm_ptr, expected_vm,
+            "cannot use a ucode Value from one Vm inside another Vm"
+        );
     }
 
     /// Consume this `Value`, transferring ownership of its refcount to C without calling `ucv_put`.
@@ -282,12 +298,16 @@ impl<'vm> Value<'vm> {
                 return None;
             }
             let elem = sys::ucv_array_get(self.raw, index);
-            Some(Value::from_borrowed(elem))
+            Some(Value::from_borrowed(self.vm_ptr, elem))
         }
     }
 
     /// Push a value onto a `UC_ARRAY`. Returns `false` if not a mutable array.
+    ///
+    /// # Panics
+    /// Panics if `item` belongs to a different [`Vm`](crate::Vm).
     pub fn array_push(&self, item: Value<'vm>) -> bool {
+        item.assert_same_vm(self.vm_ptr);
         if !self.is_array() || unsafe { sys::uc_shim_is_constant(self.raw) } {
             return false;
         }
@@ -302,7 +322,11 @@ impl<'vm> Value<'vm> {
     }
 
     /// Set element at `index` of a `UC_ARRAY`. Returns `false` if not a mutable array.
+    ///
+    /// # Panics
+    /// Panics if `item` belongs to a different [`Vm`](crate::Vm).
     pub fn array_set(&self, index: usize, item: Value<'vm>) -> bool {
+        item.assert_same_vm(self.vm_ptr);
         if !self.is_array() || unsafe { sys::uc_shim_is_constant(self.raw) } {
             return false;
         }
@@ -334,7 +358,7 @@ impl<'vm> Value<'vm> {
             let val = sys::ucv_object_lookup(self.raw, key_uv, &mut exists);
             sys::ucv_put(key_uv);
             if exists {
-                Some(Value::from_borrowed(val))
+                Some(Value::from_borrowed(self.vm_ptr, val))
             } else {
                 None
             }
@@ -343,7 +367,11 @@ impl<'vm> Value<'vm> {
 
     /// Insert or replace a key-value pair in a `UC_OBJECT`.
     /// Supports arbitrary Rust `&str` keys (including keys with embedded NUL bytes).
+    ///
+    /// # Panics
+    /// Panics if `value` belongs to a different [`Vm`](crate::Vm).
     pub fn object_set(&self, key: &str, value: Value<'vm>) -> bool {
+        value.assert_same_vm(self.vm_ptr);
         if !self.is_object() {
             return false;
         }
@@ -388,6 +416,7 @@ impl<'vm> Value<'vm> {
             }
             Some(ObjectIter {
                 iter: iter_box,
+                vm_ptr: self.vm_ptr,
                 _owner: PhantomData,
             })
         }
@@ -396,7 +425,7 @@ impl<'vm> Value<'vm> {
 
 impl Clone for Value<'_> {
     fn clone(&self) -> Self {
-        unsafe { Self::from_borrowed(self.raw) }
+        unsafe { Self::from_borrowed(self.vm_ptr, self.raw) }
     }
 }
 
@@ -436,6 +465,7 @@ impl fmt::Debug for Value<'_> {
 /// links active iterators into an intrusive singly-linked list on `uc_object_t`.
 pub struct ObjectIter<'a, 'vm> {
     iter: Box<MaybeUninit<sys::uc_object_iterator_t>>,
+    vm_ptr: *const sys::uc_vm_t,
     _owner: PhantomData<&'a Value<'vm>>,
 }
 
@@ -447,7 +477,10 @@ impl<'a, 'vm> Iterator for ObjectIter<'a, 'vm> {
             let mut key: *mut sys::uc_value_t = ptr::null_mut();
             let mut val: *mut sys::uc_value_t = ptr::null_mut();
             if sys::uc_object_iterator_next(self.iter.as_mut_ptr(), &mut key, &mut val) {
-                Some((Value::from_borrowed(key), Value::from_borrowed(val)))
+                Some((
+                    Value::from_borrowed(self.vm_ptr, key),
+                    Value::from_borrowed(self.vm_ptr, val),
+                ))
             } else {
                 None
             }
@@ -490,7 +523,7 @@ impl RootedValue {
             Rc::ptr_eq(&self.vm, &vm.inner),
             "RootedValue belongs to a different Vm instance"
         );
-        unsafe { Value::from_borrowed(self.raw) }
+        unsafe { Value::from_borrowed(vm.inner.vm_ptr(), self.raw) }
     }
 
     /// Return the `ucode` type of this rooted value.

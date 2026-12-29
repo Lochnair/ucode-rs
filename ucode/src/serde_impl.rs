@@ -15,8 +15,18 @@ use crate::vm::Context;
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 /// Serialize a Rust value directly into a `ucode` [`Value`].
-pub fn to_value<'vm, T: Serialize + ?Sized>(ctx: &Context<'vm>, value: &T) -> Result<Value<'vm>> {
-    value.serialize(Serializer { ctx })
+pub fn to_value<'a, T: Serialize + ?Sized>(ctx: &'a Context<'_>, value: &T) -> Result<Value<'a>> {
+    to_value_raw(ctx.vm_ptr, value)
+}
+
+pub(crate) fn to_value_raw<'vm, T: Serialize + ?Sized>(
+    vm_ptr: *mut ucode_sys::uc_vm_t,
+    value: &T,
+) -> Result<Value<'vm>> {
+    value.serialize(Serializer {
+        vm_ptr,
+        _marker: std::marker::PhantomData,
+    })
 }
 
 /// Deserialize a Rust value directly from a `ucode` [`Value`] using [`DEFAULT_MAX_DEPTH`].
@@ -39,81 +49,143 @@ pub fn from_value_with_max_depth<T: DeserializeOwned>(
 // Serializer
 // ============================================================================
 
-struct Serializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct Serializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
+    _marker: std::marker::PhantomData<&'vm ()>,
 }
 
-impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
+impl<'vm> Serializer<'vm> {
+    fn null(&self) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, std::ptr::null_mut()) }
+    }
+
+    fn bool(&self, b: bool) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_boolean_new(b)) }
+    }
+
+    fn i64(&self, n: i64) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_int64_new(n)) }
+    }
+
+    fn u64(&self, n: u64) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_uint64_new(n)) }
+    }
+
+    fn f64(&self, n: f64) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_double_new(n)) }
+    }
+
+    fn string(&self, s: &str) -> Value<'vm> {
+        self.bytes(s.as_bytes())
+    }
+
+    fn bytes(&self, b: &[u8]) -> Value<'vm> {
+        unsafe {
+            Value::from_owned(
+                self.vm_ptr,
+                ucode_sys::ucv_string_new_length(b.as_ptr() as *const libc::c_char, b.len()),
+            )
+        }
+    }
+
+    fn array(&self) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_array_new(self.vm_ptr)) }
+    }
+
+    fn array_with_capacity(&self, len: usize) -> Value<'vm> {
+        unsafe {
+            Value::from_owned(
+                self.vm_ptr,
+                ucode_sys::ucv_array_new_length(self.vm_ptr, len),
+            )
+        }
+    }
+
+    fn object(&self) -> Value<'vm> {
+        unsafe { Value::from_owned(self.vm_ptr, ucode_sys::ucv_object_new(self.vm_ptr)) }
+    }
+
+    fn object_with_capacity(&self, size: usize) -> Value<'vm> {
+        unsafe {
+            Value::from_owned(
+                self.vm_ptr,
+                ucode_sys::ucv_object_new_size(self.vm_ptr, size),
+            )
+        }
+    }
+}
+
+impl<'vm> ser::Serializer for Serializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
-    type SerializeSeq = SeqSerializer<'a, 'vm>;
-    type SerializeTuple = SeqSerializer<'a, 'vm>;
-    type SerializeTupleStruct = SeqSerializer<'a, 'vm>;
-    type SerializeTupleVariant = TupleVariantSerializer<'a, 'vm>;
-    type SerializeMap = MapSerializer<'a, 'vm>;
-    type SerializeStruct = StructSerializer<'a, 'vm>;
-    type SerializeStructVariant = StructVariantSerializer<'a, 'vm>;
+    type SerializeSeq = SeqSerializer<'vm>;
+    type SerializeTuple = SeqSerializer<'vm>;
+    type SerializeTupleStruct = SeqSerializer<'vm>;
+    type SerializeTupleVariant = TupleVariantSerializer<'vm>;
+    type SerializeMap = MapSerializer<'vm>;
+    type SerializeStruct = StructSerializer<'vm>;
+    type SerializeStructVariant = StructVariantSerializer<'vm>;
 
     fn serialize_bool(self, v: bool) -> Result<Value<'vm>> {
-        Ok(self.ctx.bool(v))
+        Ok(self.bool(v))
     }
 
     fn serialize_i8(self, v: i8) -> Result<Value<'vm>> {
-        Ok(self.ctx.i64(v as i64))
+        Ok(self.i64(v as i64))
     }
 
     fn serialize_i16(self, v: i16) -> Result<Value<'vm>> {
-        Ok(self.ctx.i64(v as i64))
+        Ok(self.i64(v as i64))
     }
 
     fn serialize_i32(self, v: i32) -> Result<Value<'vm>> {
-        Ok(self.ctx.i64(v as i64))
+        Ok(self.i64(v as i64))
     }
 
     fn serialize_i64(self, v: i64) -> Result<Value<'vm>> {
-        Ok(self.ctx.i64(v))
+        Ok(self.i64(v))
     }
 
     fn serialize_u8(self, v: u8) -> Result<Value<'vm>> {
-        Ok(self.ctx.u64(v as u64))
+        Ok(self.u64(v as u64))
     }
 
     fn serialize_u16(self, v: u16) -> Result<Value<'vm>> {
-        Ok(self.ctx.u64(v as u64))
+        Ok(self.u64(v as u64))
     }
 
     fn serialize_u32(self, v: u32) -> Result<Value<'vm>> {
-        Ok(self.ctx.u64(v as u64))
+        Ok(self.u64(v as u64))
     }
 
     fn serialize_u64(self, v: u64) -> Result<Value<'vm>> {
-        Ok(self.ctx.u64(v))
+        Ok(self.u64(v))
     }
 
     fn serialize_f32(self, v: f32) -> Result<Value<'vm>> {
-        Ok(self.ctx.f64(v as f64))
+        Ok(self.f64(v as f64))
     }
 
     fn serialize_f64(self, v: f64) -> Result<Value<'vm>> {
-        Ok(self.ctx.f64(v))
+        Ok(self.f64(v))
     }
 
     fn serialize_char(self, v: char) -> Result<Value<'vm>> {
         let mut buf = [0u8; 4];
-        Ok(self.ctx.string(v.encode_utf8(&mut buf)))
+        Ok(self.string(v.encode_utf8(&mut buf)))
     }
 
     fn serialize_str(self, v: &str) -> Result<Value<'vm>> {
-        Ok(self.ctx.string(v))
+        Ok(self.string(v))
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<Value<'vm>> {
-        Ok(self.ctx.bytes(v))
+        Ok(self.bytes(v))
     }
 
     fn serialize_none(self) -> Result<Value<'vm>> {
-        Ok(self.ctx.null())
+        Ok(self.null())
     }
 
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value<'vm>> {
@@ -121,11 +193,11 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
     }
 
     fn serialize_unit(self) -> Result<Value<'vm>> {
-        Ok(self.ctx.null())
+        Ok(self.null())
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<Value<'vm>> {
-        Ok(self.ctx.null())
+        Ok(self.null())
     }
 
     fn serialize_unit_variant(
@@ -134,7 +206,7 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
         _variant_index: u32,
         variant: &'static str,
     ) -> Result<Value<'vm>> {
-        Ok(self.ctx.string(variant))
+        Ok(self.string(variant))
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
@@ -152,7 +224,7 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
         variant: &'static str,
         value: &T,
     ) -> Result<Value<'vm>> {
-        let obj = self.ctx.object_with_capacity(1);
+        let obj = self.object_with_capacity(1);
         let v = value.serialize(self)?;
         obj.object_set(variant, v);
         Ok(obj)
@@ -160,10 +232,13 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
         let arr = match len {
-            Some(n) => self.ctx.array_with_capacity(n),
-            None => self.ctx.array(),
+            Some(n) => self.array_with_capacity(n),
+            None => self.array(),
         };
-        Ok(SeqSerializer { ctx: self.ctx, arr })
+        Ok(SeqSerializer {
+            vm_ptr: self.vm_ptr,
+            arr,
+        })
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple> {
@@ -185,29 +260,31 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant> {
+        let arr = self.array_with_capacity(len);
         Ok(TupleVariantSerializer {
-            ctx: self.ctx,
+            vm_ptr: self.vm_ptr,
             variant,
-            arr: self.ctx.array_with_capacity(len),
+            arr,
         })
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap> {
         let obj = match len {
-            Some(n) => self.ctx.object_with_capacity(n),
-            None => self.ctx.object(),
+            Some(n) => self.object_with_capacity(n),
+            None => self.object(),
         };
         Ok(MapSerializer {
-            ctx: self.ctx,
+            vm_ptr: self.vm_ptr,
             obj,
             next_key: None,
         })
     }
 
     fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
+        let obj = self.object_with_capacity(len);
         Ok(StructSerializer {
-            ctx: self.ctx,
-            obj: self.ctx.object_with_capacity(len),
+            vm_ptr: self.vm_ptr,
+            obj,
         })
     }
 
@@ -218,25 +295,26 @@ impl<'a, 'vm> ser::Serializer for Serializer<'a, 'vm> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStructVariant> {
+        let obj = self.object_with_capacity(len);
         Ok(StructVariantSerializer {
-            ctx: self.ctx,
+            vm_ptr: self.vm_ptr,
             variant,
-            obj: self.ctx.object_with_capacity(len),
+            obj,
         })
     }
 }
 
-struct SeqSerializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct SeqSerializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
     arr: Value<'vm>,
 }
 
-impl<'a, 'vm> SerializeSeq for SeqSerializer<'a, 'vm> {
+impl<'vm> SerializeSeq for SeqSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        let v = value.serialize(Serializer { ctx: self.ctx })?;
+        let v = to_value_raw(self.vm_ptr, value)?;
         self.arr.array_push(v);
         Ok(())
     }
@@ -246,7 +324,7 @@ impl<'a, 'vm> SerializeSeq for SeqSerializer<'a, 'vm> {
     }
 }
 
-impl<'a, 'vm> SerializeTuple for SeqSerializer<'a, 'vm> {
+impl<'vm> SerializeTuple for SeqSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
@@ -259,7 +337,7 @@ impl<'a, 'vm> SerializeTuple for SeqSerializer<'a, 'vm> {
     }
 }
 
-impl<'a, 'vm> SerializeTupleStruct for SeqSerializer<'a, 'vm> {
+impl<'vm> SerializeTupleStruct for SeqSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
@@ -272,41 +350,43 @@ impl<'a, 'vm> SerializeTupleStruct for SeqSerializer<'a, 'vm> {
     }
 }
 
-struct TupleVariantSerializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct TupleVariantSerializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
     variant: &'static str,
     arr: Value<'vm>,
 }
 
-impl<'a, 'vm> SerializeTupleVariant for TupleVariantSerializer<'a, 'vm> {
+impl<'vm> SerializeTupleVariant for TupleVariantSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        let v = value.serialize(Serializer { ctx: self.ctx })?;
+        let v = to_value_raw(self.vm_ptr, value)?;
         self.arr.array_push(v);
         Ok(())
     }
 
     fn end(self) -> Result<Value<'vm>> {
-        let obj = self.ctx.object_with_capacity(1);
-        obj.object_set(self.variant, self.arr);
-        Ok(obj)
+        let outer = unsafe {
+            Value::from_owned(self.vm_ptr, ucode_sys::ucv_object_new_size(self.vm_ptr, 1))
+        };
+        outer.object_set(self.variant, self.arr);
+        Ok(outer)
     }
 }
 
-struct MapSerializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct MapSerializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
     obj: Value<'vm>,
     next_key: Option<Value<'vm>>,
 }
 
-impl<'a, 'vm> SerializeMap for MapSerializer<'a, 'vm> {
+impl<'vm> SerializeMap for MapSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
-        let k = key.serialize(Serializer { ctx: self.ctx })?;
+        let k = to_value_raw(self.vm_ptr, key)?;
         self.next_key = Some(k);
         Ok(())
     }
@@ -316,7 +396,9 @@ impl<'a, 'vm> SerializeMap for MapSerializer<'a, 'vm> {
             .next_key
             .take()
             .ok_or_else(|| Error::Serde("serialize_value called before serialize_key".into()))?;
-        let val = value.serialize(Serializer { ctx: self.ctx })?;
+        let val = to_value_raw(self.vm_ptr, value)?;
+        key.assert_same_vm(self.vm_ptr);
+        val.assert_same_vm(self.vm_ptr);
         unsafe {
             let key_raw = key.into_raw();
             let val_raw = val.into_raw();
@@ -335,12 +417,12 @@ impl<'a, 'vm> SerializeMap for MapSerializer<'a, 'vm> {
     }
 }
 
-struct StructSerializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct StructSerializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
     obj: Value<'vm>,
 }
 
-impl<'a, 'vm> SerializeStruct for StructSerializer<'a, 'vm> {
+impl<'vm> SerializeStruct for StructSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
@@ -349,7 +431,7 @@ impl<'a, 'vm> SerializeStruct for StructSerializer<'a, 'vm> {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        let v = value.serialize(Serializer { ctx: self.ctx })?;
+        let v = to_value_raw(self.vm_ptr, value)?;
         self.obj.object_set(key, v);
         Ok(())
     }
@@ -359,13 +441,13 @@ impl<'a, 'vm> SerializeStruct for StructSerializer<'a, 'vm> {
     }
 }
 
-struct StructVariantSerializer<'a, 'vm> {
-    ctx: &'a Context<'vm>,
+struct StructVariantSerializer<'vm> {
+    vm_ptr: *mut ucode_sys::uc_vm_t,
     variant: &'static str,
     obj: Value<'vm>,
 }
 
-impl<'a, 'vm> SerializeStructVariant for StructVariantSerializer<'a, 'vm> {
+impl<'vm> SerializeStructVariant for StructVariantSerializer<'vm> {
     type Ok = Value<'vm>;
     type Error = Error;
 
@@ -374,13 +456,15 @@ impl<'a, 'vm> SerializeStructVariant for StructVariantSerializer<'a, 'vm> {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        let v = value.serialize(Serializer { ctx: self.ctx })?;
+        let v = to_value_raw(self.vm_ptr, value)?;
         self.obj.object_set(key, v);
         Ok(())
     }
 
     fn end(self) -> Result<Value<'vm>> {
-        let outer = self.ctx.object_with_capacity(1);
+        let outer = unsafe {
+            Value::from_owned(self.vm_ptr, ucode_sys::ucv_object_new_size(self.vm_ptr, 1))
+        };
         outer.object_set(self.variant, self.obj);
         Ok(outer)
     }
