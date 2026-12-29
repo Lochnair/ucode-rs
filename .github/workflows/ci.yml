@@ -73,7 +73,13 @@ jobs:
           HOSTPKG_BIN="$SDK_DIR/staging_dir/hostpkg/bin"
           HOST_BIN="$SDK_DIR/staging_dir/host/bin"
 
-          export PATH="$HOSTPKG_BIN:$HOST_BIN:$TOOLCHAIN_DIR/bin:$PATH"
+          export PATH="$STAGING_DIR/host/bin:$HOSTPKG_BIN:$HOST_BIN:$TOOLCHAIN_DIR/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            CARGO_BIN=$(find /builder/staging_dir -name cargo -type f 2>/dev/null | head -n 1 || true)
+            if [ -n "$CARGO_BIN" ]; then
+              export PATH="$(dirname "$CARGO_BIN"):$PATH"
+            fi
+          fi
 
           # Locate libclang (either preinstalled or inside OpenWrt's hostpkg/llvm).
           LIBCLANG_SO=$(find /builder/staging_dir /usr/lib /usr/local/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)
