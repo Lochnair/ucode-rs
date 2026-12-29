@@ -40,15 +40,9 @@ jobs:
           - name: armsr-armv8 (aarch64 LE)
             image: ghcr.io/lochnair/openwrt-sdk-rust:armsr-armv8-25.12.7
             target: aarch64-unknown-linux-musl
-          - name: x86-64 (x86_64 LE)
-            image: ghcr.io/lochnair/openwrt-sdk-rust:x86-64-25.12.7
-            target: x86_64-unknown-linux-musl
           - name: armsr-armv7 (armv7 LE 32-bit)
             image: ghcr.io/lochnair/openwrt-sdk-rust:armsr-armv7-25.12.7
             target: armv7-unknown-linux-musleabihf
-          - name: ramips-mt7621 (mipsel LE 32-bit)
-            image: ghcr.io/lochnair/openwrt-sdk-rust:ramips-mt7621-25.12.7
-            target: mipsel-unknown-linux-musl
           - name: ath79-generic (mips BE 32-bit)
             image: ghcr.io/lochnair/openwrt-sdk-rust:ath79-generic-25.12.7
             target: mips-unknown-linux-musl
@@ -60,6 +54,7 @@ jobs:
 
     container:
       image: ${{ matrix.sdk.image }}
+      options: --user root
 
     steps:
       - uses: actions/checkout@v4
