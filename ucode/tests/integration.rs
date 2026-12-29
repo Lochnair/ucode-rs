@@ -592,3 +592,160 @@ fn test_rc_rooted_value_clone_and_reuse() {
     assert_eq!(r1.as_value(&vm).object_get("k").unwrap().as_str(), Some("v"));
     assert_eq!(r2.as_value(&vm).object_get("k").unwrap().as_str(), Some("v"));
 }
+
+// ============================================================================
+// 9. Regression tests: UserData type_name collisions, cross-VM mixing, GC-safe callbacks
+// ============================================================================
+
+struct CollidingA {
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for CollidingA {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl UserData for CollidingA {
+    fn type_name() -> &'static str {
+        "test.CollidingType"
+    }
+}
+
+struct CollidingB {
+    _payload: String,
+}
+
+impl UserData for CollidingB {
+    fn type_name() -> &'static str {
+        "test.CollidingType"
+    }
+}
+
+#[test]
+fn test_userdata_type_name_collision_returns_error() {
+    let drops_a = Arc::new(AtomicUsize::new(0));
+    {
+        let vm = Vm::new();
+        let a = vm
+            .create_userdata(CollidingA {
+                drops: Arc::clone(&drops_a),
+            })
+            .unwrap();
+        vm.set_global("a", a);
+
+        // Registering a different Rust type under the same type_name() must fail cleanly.
+        let err = vm
+            .create_userdata(CollidingB {
+                _payload: "would corrupt heap if allowed".into(),
+            })
+            .unwrap_err();
+        match err {
+            Error::Conversion(msg) => {
+                assert!(
+                    msg.contains("already registered for a different Rust type"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected Error::Conversion, got {other:?}"),
+        }
+
+        // Creating another instance of CollidingA still works cleanly.
+        let a2 = vm
+            .create_userdata(CollidingA {
+                drops: Arc::clone(&drops_a),
+            })
+            .unwrap();
+        vm.set_global("a2", a2);
+    }
+    assert_eq!(drops_a.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+#[should_panic(expected = "another Vm")]
+fn test_cross_vm_set_global_panics() {
+    let vm1 = Vm::new();
+    let vm2 = Vm::new();
+    let obj1 = vm1.object();
+    vm2.set_global("stolen", obj1);
+}
+
+#[test]
+#[should_panic(expected = "another Vm")]
+fn test_cross_vm_container_insert_panics() {
+    let vm1 = Vm::new();
+    let vm2 = Vm::new();
+    let arr1 = vm1.array();
+    let obj2 = vm2.object();
+    arr1.array_push(obj2);
+}
+
+#[test]
+#[should_panic(expected = "another Vm")]
+fn test_cross_vm_root_panics() {
+    let vm1 = Vm::new();
+    let vm2 = Vm::new();
+    let obj1 = vm1.object();
+    let _ = vm2.root(&obj1);
+}
+
+#[test]
+fn test_callback_calls_ucode_with_gc_and_cyclic_objects() {
+    let mut vm = Vm::new();
+
+    // Hold a cyclic object via RootedValue while calling into ucode (which triggers gc())
+    // both from a Rust callback via `&mut Context` and directly via `Vm::call_rooted`.
+    let rooted_cycle = vm
+        .eval_rooted("let c = { tag: 'alive' }; c.self = c; c")
+        .unwrap();
+
+    let invoker = vm.create_function(|ctx, args| {
+        let cb = args
+            .first()
+            .ok_or_else(|| Error::type_error("missing callback"))?;
+        ctx.call(cb, &args[1..])
+    });
+    vm.set_global("invoke_cb", invoker);
+
+    let res: i64 = vm
+        .eval_into(
+            r#"
+            invoke_cb(function(x) {
+                for (let i = 0; i < 40; i++) {
+                    let g = {};
+                    g.self = g;
+                }
+                gc();
+                return x * 2;
+            }, 21)
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, 42);
+
+    // Also invoke via Vm::call_rooted with a function that runs gc().
+    let gc_fn = vm
+        .eval_rooted("(function(v) { let g = {}; g.self = g; gc(); return v + 1; })")
+        .unwrap();
+    let arg = vm.root(&vm.i64(99));
+    let out_i64 = {
+        let out = vm.call_rooted(&gc_fn, &[&arg]).unwrap();
+        out.as_i64()
+    };
+    assert_eq!(out_i64, Some(100));
+
+    // Rooted cyclic object must remain intact after all GC cycles.
+    {
+        let c = rooted_cycle.as_value(&vm);
+        assert_eq!(c.object_get("tag").unwrap().as_str(), Some("alive"));
+        assert_eq!(
+            c.object_get("self")
+                .unwrap()
+                .object_get("tag")
+                .unwrap()
+                .as_str(),
+            Some("alive")
+        );
+    }
+}
