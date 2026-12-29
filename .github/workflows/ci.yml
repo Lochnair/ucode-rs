@@ -62,7 +62,18 @@ jobs:
           submodules: recursive
 
       - name: Build & link tests (${{ matrix.mode.name }})
+        shell: bash
         run: |
+          for d in /home/*/.cargo/bin /root/.cargo/bin /usr/local/cargo/bin /builder/.cargo/bin; do
+            [ -d "$d" ] && export PATH="$d:$PATH"
+          done
+          for h in /home/* /builder /opt/rust /usr/local; do
+            [ -d "$h/.rustup" ] && export RUSTUP_HOME="$h/.rustup"
+            [ -d "$h/.cargo" ] && export CARGO_HOME="$h/.cargo"
+          done
+          echo "=== SDK Environment ==="
+          env | sort
+          which cargo rustc || true
           cargo test --workspace --no-run \
             --target "${{ matrix.sdk.target }}" \
             --features "${{ matrix.mode.features }}"
