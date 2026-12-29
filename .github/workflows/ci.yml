@@ -64,16 +64,42 @@ jobs:
       - name: Build & link tests (${{ matrix.mode.name }})
         shell: bash
         run: |
-          for d in /home/*/.cargo/bin /root/.cargo/bin /usr/local/cargo/bin /builder/.cargo/bin; do
-            [ -d "$d" ] && export PATH="$d:$PATH"
-          done
-          for h in /home/* /builder /opt/rust /usr/local; do
-            [ -d "$h/.rustup" ] && export RUSTUP_HOME="$h/.rustup"
-            [ -d "$h/.cargo" ] && export CARGO_HOME="$h/.cargo"
-          done
-          echo "=== SDK Environment ==="
-          env | sort
-          which cargo rustc || true
+          set -euo pipefail
+
+          # Locate OpenWrt SDK directories under /builder/staging_dir.
+          SDK_DIR=/builder
+          export STAGING_DIR=$(ls -d "$SDK_DIR"/staging_dir/target-* | head -n 1)
+          TOOLCHAIN_DIR=$(ls -d "$SDK_DIR"/staging_dir/toolchain-* | head -n 1)
+          HOSTPKG_BIN="$SDK_DIR/staging_dir/hostpkg/bin"
+          HOST_BIN="$SDK_DIR/staging_dir/host/bin"
+
+          export PATH="$HOSTPKG_BIN:$HOST_BIN:$TOOLCHAIN_DIR/bin:$PATH"
+
+          # Ensure host clang/libclang (for bindgen) and cmake are available.
+          if ! command -v cmake >/dev/null 2>&1 || ! ldconfig -p | grep -q libclang; then
+            apt-get update -qq
+            apt-get install -y -qq cmake pkg-config libclang-dev >/dev/null
+          fi
+
+          # Find the OpenWrt cross-compiler and wire up cc-rs / cargo linker env vars.
+          CROSS_GCC=$(ls "$TOOLCHAIN_DIR"/bin/*-openwrt-linux-musl*-gcc | head -n 1)
+          CROSS_AR=$(ls "$TOOLCHAIN_DIR"/bin/*-openwrt-linux-musl*-ar | head -n 1)
+          TARGET="${{ matrix.sdk.target }}"
+          TARGET_UNDERSCORE="${TARGET//-/_}"
+          TARGET_UPPER=$(echo "$TARGET_UNDERSCORE" | tr '[:lower:]' '[:upper:]')
+
+          export "CC_${TARGET_UNDERSCORE}=$CROSS_GCC"
+          export "AR_${TARGET_UNDERSCORE}=$CROSS_AR"
+          export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CROSS_GCC"
+          export "RUSTFLAGS=-C target-feature=-crt-static"
+
+          echo "STAGING_DIR=$STAGING_DIR"
+          echo "CROSS_GCC=$CROSS_GCC"
+          rustc --version
+          cargo --version
+          ls -la "$STAGING_DIR/usr/include" | head -n 30 || true
+          ls -la "$STAGING_DIR/usr/lib/libucode"* "$STAGING_DIR/usr/lib/libjson-c"* 2>/dev/null || true
+
           cargo test --workspace --no-run \
-            --target "${{ matrix.sdk.target }}" \
+            --target "$TARGET" \
             --features "${{ matrix.mode.features }}"
