@@ -109,14 +109,52 @@ void uc_shim_reset_frames_to_depth(uc_vm_t *vm, size_t target_frames, size_t tar
         vm->stack.entries[vm->stack.count] = NULL;
     }
 
-    /* Clear break flag and drain non-blocking break notify pipe. */
+    /* Clear break flag and drain non-blocking break notify pipe when supported. */
+#ifdef UCODE_HAS_BREAK
     vm->break_requested = false;
     if (vm->break_notifyfd[0] >= 0) {
         char drain[64];
         while (read(vm->break_notifyfd[0], drain, sizeof(drain)) > 0) {}
     }
+#endif
 }
 
 void uc_shim_reset_after_break(uc_vm_t *vm) {
     uc_shim_reset_frames_to_depth(vm, 0, 0);
+}
+
+bool uc_shim_has_break(void) {
+#ifdef UCODE_HAS_BREAK
+    return true;
+#else
+    return false;
+#endif
+}
+
+void uc_shim_break_request(uc_vm_t *vm) {
+#ifdef UCODE_HAS_BREAK
+    if (vm)
+        uc_vm_break_request(vm);
+#else
+    (void)vm;
+#endif
+}
+
+void uc_shim_set_break_requested(uc_vm_t *vm, bool val) {
+#ifdef UCODE_HAS_BREAK
+    if (vm)
+        vm->break_requested = val;
+#else
+    (void)vm;
+    (void)val;
+#endif
+}
+
+bool uc_shim_status_is_break(uc_vm_status_t status) {
+#ifdef UCODE_HAS_BREAK
+    return status == STATUS_BREAK;
+#else
+    (void)status;
+    return false;
+#endif
 }

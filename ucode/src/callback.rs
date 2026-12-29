@@ -89,7 +89,7 @@ pub(crate) unsafe fn raise_error_on_vm(vm_ptr: *mut sys::uc_vm_t, err: &Error) {
         Error::Break => {
             // Re-arm break_requested so the outer uc_vm_execute_chunk exits with STATUS_BREAK
             // instead of turning Break into a Runtime exception.
-            (*vm_ptr).break_requested = true;
+            sys::uc_shim_set_break_requested(vm_ptr, true);
             return;
         }
         Error::Exit(code) => {

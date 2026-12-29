@@ -79,7 +79,7 @@ impl BreakHandle {
         let guard = self.state.vm_ptr.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(vm_ptr) = *guard {
             unsafe {
-                sys::uc_vm_break_request(vm_ptr);
+                sys::uc_shim_break_request(vm_ptr);
             }
         }
     }
@@ -753,7 +753,7 @@ impl Vm {
                     sys::uc_program_put(prog);
                     Err(Error::Exit(code))
                 }
-                sys::STATUS_BREAK => {
+                status if sys::uc_shim_status_is_break(status) => {
                     sys::ucv_put(retval);
                     // STATUS_BREAK leaves interrupted callframes and stack slots behind for
                     // debugger resume; unwind them cleanly so subsequent eval() calls work.

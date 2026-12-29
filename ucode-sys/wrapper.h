@@ -22,3 +22,7 @@ void uc_shim_search_path_add(uc_search_path_t *search_path, const char *path);
 void uc_shim_search_path_free(uc_search_path_t *search_path);
 void uc_shim_reset_after_break(uc_vm_t *vm);
 void uc_shim_reset_frames_to_depth(uc_vm_t *vm, size_t target_frames, size_t target_stack);
+bool uc_shim_has_break(void);
+void uc_shim_break_request(uc_vm_t *vm);
+void uc_shim_set_break_requested(uc_vm_t *vm, bool val);
+bool uc_shim_status_is_break(uc_vm_status_t status);

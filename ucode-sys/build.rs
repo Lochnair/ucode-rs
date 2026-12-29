@@ -34,9 +34,19 @@ fn main() {
         }
     }
 
+    // Detect optional newer libucode APIs (e.g. uc_vm_break_request was added after OpenWrt 25.12).
+    let has_break = paths.include_dirs.iter().any(|inc| {
+        std::fs::read_to_string(inc.join("ucode/vm.h"))
+            .map(|s| s.contains("uc_vm_break_request"))
+            .unwrap_or(false)
+    });
+
     // Compile the tiny C shim for static inline helpers and non-variadic exception raising.
     let mut cc_build = cc::Build::new();
     cc_build.file("src/shim.c");
+    if has_break {
+        cc_build.define("UCODE_HAS_BREAK", None);
+    }
     for inc in &paths.include_dirs {
         cc_build.include(inc);
     }
@@ -275,12 +285,17 @@ fn build_vendored() -> LibraryPaths {
         staging_path.as_deref(),
     );
 
-    // Static libucode calls math, dlopen, and pthread_kill; ensure system libs are linked on Linux.
+    // Static libucode calls math, dlopen, pthread_kill, and (on 32-bit MIPS/PowerPC)
+    // 64-bit atomic helpers from libatomic.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_os == "linux" {
         push_unique_dynamic_lib(&mut libs, "m".to_string());
         push_unique_dynamic_lib(&mut libs, "dl".to_string());
         push_unique_dynamic_lib(&mut libs, "pthread".to_string());
+        if matches!(target_arch.as_str(), "mips" | "powerpc") {
+            push_unique_dynamic_lib(&mut libs, "atomic".to_string());
+        }
     }
 
     LibraryPaths {
