@@ -236,8 +236,10 @@ fn build_vendored() -> LibraryPaths {
 
     if let Some(ref staging) = staging_path {
         let usr_inc = staging.join("usr/include");
+        let usr_lib = staging.join("usr/lib");
         if usr_inc.join("json-c/json.h").exists() {
             cfg.define("JSONC_INCLUDE_DIRS", &usr_inc);
+            cfg.define("JSONC_LIBRARY_DIRS", &usr_lib);
             cfg.define("JSONC_LINK_LIBRARIES", "json-c");
         }
     }

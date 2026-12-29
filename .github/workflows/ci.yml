@@ -66,6 +66,16 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Stage OpenWrt's libjson-c and libucode into STAGING_DIR/usr.
+          su -s /bin/bash buildbot -c '
+            set -euo pipefail
+            cd /builder
+            ./scripts/feeds update base
+            ./scripts/feeds install libjson-c ucode
+            make defconfig
+            make package/ucode/compile -j"$(nproc)"
+          '
+
           # Locate OpenWrt SDK directories under /builder/staging_dir.
           SDK_DIR=/builder
           export STAGING_DIR=$(ls -d "$SDK_DIR"/staging_dir/target-* | head -n 1)
