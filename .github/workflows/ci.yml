@@ -75,10 +75,15 @@ jobs:
 
           export PATH="$HOSTPKG_BIN:$HOST_BIN:$TOOLCHAIN_DIR/bin:$PATH"
 
-          # Ensure host clang/libclang (for bindgen) and cmake are available.
-          if ! command -v cmake >/dev/null 2>&1 || ! ldconfig -p | grep -q libclang; then
-            apt-get update -qq
-            apt-get install -y -qq cmake pkg-config libclang-dev >/dev/null
+          # Locate libclang (either preinstalled or inside OpenWrt's hostpkg/llvm).
+          LIBCLANG_SO=$(find /builder/staging_dir /usr/lib /usr/local/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)
+          if [ -n "$LIBCLANG_SO" ]; then
+            export LIBCLANG_PATH=$(dirname "$LIBCLANG_SO")
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH"
+          else
+            echo "libclang not found; installing libclang-dev"
+            apt-get update -qq || true
+            apt-get install -y -qq --fix-missing libclang-dev || true
           fi
 
           # Find the OpenWrt cross-compiler and wire up cc-rs / cargo linker env vars.
