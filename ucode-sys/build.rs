@@ -124,7 +124,15 @@ fn resolve_ucode() -> LibraryPaths {
         };
     }
 
-    // 2. OpenWrt SDK STAGING_DIR
+    // 2. Explicit vendored feature (takes precedence over STAGING_DIR's system libucode,
+    //    while still picking up STAGING_DIR's cross-compiled json-c headers/libs if present).
+    #[cfg(feature = "vendored")]
+    {
+        return build_vendored();
+    }
+
+    // 3. OpenWrt SDK STAGING_DIR
+    #[cfg(not(feature = "vendored"))]
     if let Ok(staging) = env::var("STAGING_DIR") {
         let staging_path = PathBuf::from(&staging);
         let usr = staging_path.join("usr");
@@ -146,12 +154,6 @@ fn resolve_ucode() -> LibraryPaths {
                 sysroot: Some(staging_path),
             };
         }
-    }
-
-    // 3. Vendored static CMake build
-    #[cfg(feature = "vendored")]
-    {
-        return build_vendored();
     }
 
     // 4. System pkg-config
@@ -224,8 +226,21 @@ fn build_vendored() -> LibraryPaths {
         vendor_dir.display()
     );
 
+    let staging_path = env::var("STAGING_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
     let mut cfg = cmake::Config::new(&wrapper_cmake_dir);
     cfg.define("UCODE_SRC_DIR", &vendor_dir);
+
+    if let Some(ref staging) = staging_path {
+        let usr_inc = staging.join("usr/include");
+        if usr_inc.join("json-c/json.h").exists() {
+            cfg.define("JSONC_INCLUDE_DIRS", &usr_inc);
+            cfg.define("JSONC_LINK_LIBRARIES", "json-c");
+        }
+    }
 
     let dst = cfg.build();
     let lib_dir = dst.join("lib");
@@ -234,7 +249,12 @@ fn build_vendored() -> LibraryPaths {
     let mut lib_dirs = vec![lib_dir];
     let mut libs = vec![LinkLib::Static("ucode".to_string())];
 
-    append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, None);
+    append_json_c(
+        &mut include_dirs,
+        &mut lib_dirs,
+        &mut libs,
+        staging_path.as_deref(),
+    );
 
     // Static libucode calls math, dlopen, and pthread_kill; ensure system libs are linked on Linux.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -248,7 +268,7 @@ fn build_vendored() -> LibraryPaths {
         include_dirs,
         lib_dirs,
         libs,
-        sysroot: None,
+        sysroot: staging_path,
     }
 }
 

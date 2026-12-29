@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-native:
+    name: Linux Native (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - vendored
+          - vendored,send
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake pkg-config libjson-c-dev libclang-dev
+
+      - name: Run workspace tests
+        run: cargo test --workspace --features "${{ matrix.features }}"
+
+  openwrt-matrix:
+    name: OpenWrt ${{ matrix.sdk.name }} (${{ matrix.mode.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk:
+          - name: armsr-armv8 (aarch64 LE)
+            image: ghcr.io/lochnair/openwrt-sdk-rust:armsr-armv8-25.12.7
+            target: aarch64-unknown-linux-musl
+          - name: x86-64 (x86_64 LE)
+            image: ghcr.io/lochnair/openwrt-sdk-rust:x86-64-25.12.7
+            target: x86_64-unknown-linux-musl
+          - name: armsr-armv7 (armv7 LE 32-bit)
+            image: ghcr.io/lochnair/openwrt-sdk-rust:armsr-armv7-25.12.7
+            target: armv7-unknown-linux-musleabihf
+          - name: ramips-mt7621 (mipsel LE 32-bit)
+            image: ghcr.io/lochnair/openwrt-sdk-rust:ramips-mt7621-25.12.7
+            target: mipsel-unknown-linux-musl
+          - name: ath79-generic (mips BE 32-bit)
+            image: ghcr.io/lochnair/openwrt-sdk-rust:ath79-generic-25.12.7
+            target: mips-unknown-linux-musl
+        mode:
+          - name: system-ucode
+            features: "send"
+          - name: vendored-ucode
+            features: "vendored,send"
+
+    container:
+      image: ${{ matrix.sdk.image }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build & link tests (${{ matrix.mode.name }})
+        run: |
+          cargo test --workspace --no-run \
+            --target "${{ matrix.sdk.target }}" \
+            --features "${{ matrix.mode.features }}"

@@ -13,7 +13,9 @@ if(NOT DEFINED UCODE_SRC_DIR)
   message(FATAL_ERROR "UCODE_SRC_DIR must be set")
 endif()
 
-pkg_check_modules(JSONC REQUIRED json-c)
+if(NOT DEFINED JSONC_INCLUDE_DIRS)
+  pkg_check_modules(JSONC REQUIRED json-c)
+endif()
 
 set(UCODE_SOURCES
   "${UCODE_SRC_DIR}/lexer.c"
