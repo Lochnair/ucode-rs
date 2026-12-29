@@ -1,0 +1,3 @@
+[submodule "ucode-sys/vendor/ucode"]
+	path = ucode-sys/vendor/ucode
+	url = https://github.com/ucode-lang/ucode.git
