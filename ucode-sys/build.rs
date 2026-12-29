@@ -1,11 +1,15 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+enum LinkLib {
+    Dynamic(String),
+    Static(String),
+}
+
 struct LibraryPaths {
     include_dirs: Vec<PathBuf>,
     lib_dirs: Vec<PathBuf>,
-    rpath_dirs: Vec<PathBuf>,
-    libs: Vec<String>,
+    libs: Vec<LinkLib>,
     sysroot: Option<PathBuf>,
 }
 
@@ -15,17 +19,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TARGET_SYSROOT");
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=src/shim.c");
+    println!("cargo:rerun-if-changed=vendor-cmake/CMakeLists.txt");
 
     let paths = resolve_ucode();
 
     for dir in &paths.lib_dirs {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    for dir in &paths.rpath_dirs {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
-    }
     for lib in &paths.libs {
-        println!("cargo:rustc-link-lib={lib}");
+        match lib {
+            LinkLib::Dynamic(name) => println!("cargo:rustc-link-lib={name}"),
+            LinkLib::Static(name) => println!("cargo:rustc-link-lib=static={name}"),
+        }
     }
 
     // Compile the tiny C shim for static inline helpers and non-variadic exception raising.
@@ -104,13 +109,14 @@ fn resolve_ucode() -> LibraryPaths {
             base.join("usr/lib")
         };
         let mut include_dirs = vec![inc];
-        let mut lib_dirs = vec![lib.clone()];
-        let mut libs = vec!["ucode".to_string()];
-        append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, None);
+        let mut lib_dirs = vec![lib];
+        let mut libs = vec![LinkLib::Dynamic("ucode".to_string())];
+        // Prefer json-c inside UCODE_DIR before falling back to host pkg-config
+        // so cross-compilation does not leak host headers/libraries.
+        append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, Some(&base));
         return LibraryPaths {
             include_dirs,
             lib_dirs,
-            rpath_dirs: vec![lib],
             libs,
             sysroot: None,
         };
@@ -131,14 +137,16 @@ fn resolve_ucode() -> LibraryPaths {
             return LibraryPaths {
                 include_dirs,
                 lib_dirs: vec![lib],
-                rpath_dirs: vec![],
-                libs: vec!["ucode".to_string(), "json-c".to_string()],
+                libs: vec![
+                    LinkLib::Dynamic("ucode".to_string()),
+                    LinkLib::Dynamic("json-c".to_string()),
+                ],
                 sysroot: Some(staging_path),
             };
         }
     }
 
-    // 3. Vendored CMake build
+    // 3. Vendored static CMake build
     #[cfg(feature = "vendored")]
     {
         return build_vendored();
@@ -151,39 +159,55 @@ fn resolve_ucode() -> LibraryPaths {
     }
 }
 
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+fn push_unique_dynamic_lib(libs: &mut Vec<LinkLib>, name: String) {
+    let exists = libs.iter().any(|l| match l {
+        LinkLib::Dynamic(n) | LinkLib::Static(n) => n == &name,
+    });
+    if !exists {
+        libs.push(LinkLib::Dynamic(name));
+    }
+}
+
 fn append_json_c(
     include_dirs: &mut Vec<PathBuf>,
     lib_dirs: &mut Vec<PathBuf>,
-    libs: &mut Vec<String>,
-    sysroot: Option<&Path>,
+    libs: &mut Vec<LinkLib>,
+    prefix: Option<&Path>,
 ) {
-    if let Some(sr) = sysroot {
-        let inc = sr.join("usr/include");
-        if inc.join("json-c/json.h").exists() {
-            include_dirs.push(inc);
-            libs.push("json-c".to_string());
-            return;
+    if let Some(root) = prefix {
+        for (inc_rel, lib_rel) in [("include", "lib"), ("usr/include", "usr/lib")] {
+            let inc = root.join(inc_rel);
+            if inc.join("json-c/json.h").exists() {
+                push_unique_path(include_dirs, inc.clone());
+                push_unique_path(include_dirs, inc.join("json-c"));
+                let lib_dir = root.join(lib_rel);
+                if lib_dir.exists() {
+                    push_unique_path(lib_dirs, lib_dir);
+                }
+                push_unique_dynamic_lib(libs, "json-c".to_string());
+                return;
+            }
         }
     }
 
     if let Ok(lib) = pkg_config::Config::new().cargo_metadata(false).probe("json-c") {
         for inc in lib.include_paths {
-            if !include_dirs.contains(&inc) {
-                include_dirs.push(inc);
-            }
+            push_unique_path(include_dirs, inc);
         }
         for ldir in lib.link_paths {
-            if !lib_dirs.contains(&ldir) {
-                lib_dirs.push(ldir);
-            }
+            push_unique_path(lib_dirs, ldir);
         }
         for name in lib.libs {
-            if !libs.contains(&name) {
-                libs.push(name);
-            }
+            push_unique_dynamic_lib(libs, name);
         }
     } else {
-        libs.push("json-c".to_string());
+        push_unique_dynamic_lib(libs, "json-c".to_string());
     }
 }
 
@@ -191,58 +215,36 @@ fn append_json_c(
 fn build_vendored() -> LibraryPaths {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let vendor_dir = manifest_dir.join("vendor/ucode");
+    let wrapper_cmake_dir = manifest_dir.join("vendor-cmake");
     assert!(
         vendor_dir.join("CMakeLists.txt").exists(),
         "Vendored ucode source not found at {}",
         vendor_dir.display()
     );
 
-    let mut cfg = cmake::Config::new(&vendor_dir);
-    // Disable all optional / OpenWrt-specific modules so only json-c is needed.
-    for opt in [
-        "UBUS_SUPPORT",
-        "UCI_SUPPORT",
-        "RTNL_SUPPORT",
-        "NL80211_SUPPORT",
-        "ULOOP_SUPPORT",
-        "RESOLV_SUPPORT",
-        "DEBUG_SUPPORT",
-        "FS_SUPPORT",
-        "IO_SUPPORT",
-        "MATH_SUPPORT",
-        "NETADDR_SUPPORT",
-        "FFI_SUPPORT",
-        "STRUCT_SUPPORT",
-        "LOG_SUPPORT",
-        "SOCKET_SUPPORT",
-        "SERIAL_SUPPORT",
-        "ZLIB_SUPPORT",
-        "DIGEST_SUPPORT",
-        "DIGEST_SUPPORT_EXTENDED",
-        "UNIT_TESTING",
-    ] {
-        cfg.define(opt, "OFF");
-    }
-
-    // Build only libucode (skip CLI, udbg, examples, modules).
-    cfg.build_target("libucode");
-
-    // Disable -Werror in case a newer compiler emits new warnings.
-    cfg.cflag("-Wno-error");
+    let mut cfg = cmake::Config::new(&wrapper_cmake_dir);
+    cfg.define("UCODE_SRC_DIR", &vendor_dir);
 
     let dst = cfg.build();
-    let build_dir = dst.join("build");
+    let lib_dir = dst.join("lib");
 
     let mut include_dirs = vec![vendor_dir.join("include")];
-    let mut lib_dirs = vec![build_dir.clone()];
-    let mut libs = vec!["ucode".to_string()];
+    let mut lib_dirs = vec![lib_dir];
+    let mut libs = vec![LinkLib::Static("ucode".to_string())];
 
     append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, None);
+
+    // Static libucode calls math, dlopen, and pthread_kill; ensure system libs are linked on Linux.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        push_unique_dynamic_lib(&mut libs, "m".to_string());
+        push_unique_dynamic_lib(&mut libs, "dl".to_string());
+        push_unique_dynamic_lib(&mut libs, "pthread".to_string());
+    }
 
     LibraryPaths {
         include_dirs,
         lib_dirs,
-        rpath_dirs: vec![build_dir],
         libs,
         sysroot: None,
     }
@@ -253,12 +255,11 @@ fn resolve_system() -> LibraryPaths {
     if let Ok(lib) = pkg_config::Config::new().cargo_metadata(false).probe("ucode") {
         let mut include_dirs = lib.include_paths;
         let mut lib_dirs = lib.link_paths;
-        let mut libs = lib.libs;
+        let mut libs: Vec<LinkLib> = lib.libs.into_iter().map(LinkLib::Dynamic).collect();
         append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, None);
         return LibraryPaths {
             include_dirs,
             lib_dirs,
-            rpath_dirs: vec![],
             libs,
             sysroot: None,
         };
@@ -266,12 +267,11 @@ fn resolve_system() -> LibraryPaths {
 
     let mut include_dirs = vec![PathBuf::from("/usr/include")];
     let mut lib_dirs = vec![];
-    let mut libs = vec!["ucode".to_string()];
+    let mut libs = vec![LinkLib::Dynamic("ucode".to_string())];
     append_json_c(&mut include_dirs, &mut lib_dirs, &mut libs, None);
     LibraryPaths {
         include_dirs,
         lib_dirs,
-        rpath_dirs: vec![],
         libs,
         sysroot: None,
     }
