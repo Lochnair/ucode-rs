@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 enum LinkLib {
     Dynamic(String),
+    #[cfg_attr(not(feature = "vendored"), allow(dead_code))]
     Static(String),
 }
 
@@ -69,6 +70,7 @@ fn main() {
     for inc in &paths.include_dirs {
         builder = builder.clang_arg(format!("-I{}", inc.display()));
     }
+    builder = builder.clang_arg("-D_GNU_SOURCE");
 
     let host = env::var("HOST").unwrap_or_default();
     let target = env::var("TARGET").unwrap_or_default();

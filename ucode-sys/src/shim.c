@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <ucode/ucode.h>
 
 bool uc_shim_is_u64(uc_value_t *uv) {
