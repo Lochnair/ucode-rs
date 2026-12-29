@@ -3,7 +3,12 @@
 #endif
 
 #include <unistd.h>
-#include <ucode/ucode.h>
+#include <ucode/types.h>
+#include <ucode/vm.h>
+#include <ucode/compiler.h>
+#include <ucode/source.h>
+#include <ucode/program.h>
+#include <ucode/lib.h>
 
 bool uc_shim_is_u64(uc_value_t *uv) {
     return ucv_is_u64(uv);

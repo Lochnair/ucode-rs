@@ -80,6 +80,23 @@ fn main() {
 
     if let Some(sysroot) = &paths.sysroot {
         builder = builder.clang_arg(format!("--sysroot={}", sysroot.display()));
+        // OpenWrt SDKs keep musl libc headers (signal.h, stdio.h, etc.) in the sibling
+        // `toolchain-*/include` directory rather than inside `STAGING_DIR/usr/include`.
+        if let Some(parent) = sysroot.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("toolchain-") {
+                        let tc_inc = entry.path().join("include");
+                        if tc_inc.join("signal.h").exists() {
+                            builder = builder.clang_arg("-isystem");
+                            builder = builder.clang_arg(tc_inc.display().to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     } else if let Ok(sysroot) = env::var("TARGET_SYSROOT") {
         if !sysroot.is_empty() {
             builder = builder.clang_arg(format!("--sysroot={sysroot}"));
