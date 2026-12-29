@@ -34,7 +34,7 @@ mod tests {
 
             let mut err: *mut libc::c_char = ptr::null_mut();
             let prog = uc_compile(&mut cfg, src, &mut err);
-            uc_source_put(src);
+            uc_shim_source_put(src);
             if !err.is_null() {
                 let msg = CStr::from_ptr(err).to_string_lossy().into_owned();
                 libc::free(err as *mut libc::c_void);
@@ -49,7 +49,7 @@ mod tests {
             assert_eq!(ucv_int64_get(retval), 7);
 
             ucv_put(retval);
-            uc_program_put(prog);
+            uc_shim_program_put(prog);
             uc_vm_free(vm);
         }
     }

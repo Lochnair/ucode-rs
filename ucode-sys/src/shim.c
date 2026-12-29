@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #endif
 
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <ucode/types.h>
 #include <ucode/vm.h>
@@ -9,6 +11,15 @@
 #include <ucode/source.h>
 #include <ucode/program.h>
 #include <ucode/lib.h>
+
+typedef struct uc_shim_object_iter {
+#ifdef UCODE_HAS_OBJECT_ITER
+    uc_object_iterator_t iter;
+#else
+    struct lh_entry *cur;
+    struct lh_entry *next;
+#endif
+} uc_shim_object_iter_t;
 
 bool uc_shim_is_u64(uc_value_t *uv) {
     return ucv_is_u64(uv);
@@ -68,6 +79,44 @@ void uc_shim_search_path_add(uc_search_path_t *search_path, const char *path) {
 
 void uc_shim_search_path_free(uc_search_path_t *search_path) {
     uc_search_path_free(search_path);
+}
+
+void uc_shim_source_put(uc_source_t *src) {
+    uc_source_put(src);
+}
+
+void uc_shim_program_put(uc_program_t *prog) {
+    uc_program_put(prog);
+}
+
+void *uc_shim_vm_get_reserved(const uc_vm_t *vm) {
+    if (!vm)
+        return NULL;
+#ifdef UCODE_HAS_RESERVED
+    return vm->reserved;
+#else
+    return vm->_reserved;
+#endif
+}
+
+void uc_shim_vm_set_reserved(uc_vm_t *vm, void *ptr) {
+    if (!vm)
+        return;
+#ifdef UCODE_HAS_RESERVED
+    vm->reserved = ptr;
+#else
+    vm->_reserved = ptr;
+#endif
+}
+
+uint16_t uc_shim_gc_default_interval(void) {
+#ifdef UC_GC_DEFAULT_INTERVAL
+    return (uint16_t)UC_GC_DEFAULT_INTERVAL;
+#elif defined(GC_DEFAULT_INTERVAL)
+    return (uint16_t)GC_DEFAULT_INTERVAL;
+#else
+    return 1000;
+#endif
 }
 
 void uc_shim_reset_frames_to_depth(uc_vm_t *vm, size_t target_frames, size_t target_stack) {
@@ -157,4 +206,129 @@ bool uc_shim_status_is_break(uc_vm_status_t status) {
     (void)status;
     return false;
 #endif
+}
+
+uc_value_t *uc_shim_object_new_size(uc_vm_t *vm, size_t size) {
+#ifdef UCODE_HAS_OBJECT_ITER
+    return ucv_object_new_size(vm, size);
+#else
+    (void)size;
+    return ucv_object_new(vm);
+#endif
+}
+
+uc_value_t *uc_shim_object_lookup(uc_value_t *obj, uc_value_t *key, bool *exists) {
+#ifdef UCODE_HAS_OBJECT_ITER
+    return ucv_object_lookup(obj, key, exists);
+#else
+    char *kstr = (ucv_type(key) == UC_STRING) ? ucv_string_get(key) : NULL;
+    if (kstr)
+        return ucv_object_get(obj, kstr, exists);
+
+    char *conv = ucv_to_string(NULL, key);
+    if (!conv) {
+        if (exists)
+            *exists = false;
+        return NULL;
+    }
+    uc_value_t *res = ucv_object_get(obj, conv, exists);
+    free(conv);
+    return res;
+#endif
+}
+
+/* Takes ownership of both `key` and `val` on success only. */
+bool uc_shim_object_set(uc_value_t *obj, uc_value_t *key, uc_value_t *val) {
+#ifdef UCODE_HAS_OBJECT_ITER
+    return ucv_object_set(obj, key, val);
+#else
+    char *kstr = (ucv_type(key) == UC_STRING) ? ucv_string_get(key) : NULL;
+    bool ok;
+    if (kstr) {
+        ok = ucv_object_add(obj, kstr, val);
+    } else {
+        char *conv = ucv_to_string(NULL, key);
+        if (!conv)
+            return false;
+        ok = ucv_object_add(obj, conv, val);
+        free(conv);
+    }
+    if (ok)
+        ucv_put(key);
+    return ok;
+#endif
+}
+
+bool uc_shim_object_unset(uc_value_t *obj, uc_value_t *key) {
+#ifdef UCODE_HAS_OBJECT_ITER
+    return ucv_object_unset(obj, key);
+#else
+    char *kstr = (ucv_type(key) == UC_STRING) ? ucv_string_get(key) : NULL;
+    if (kstr)
+        return ucv_object_delete(obj, kstr);
+
+    char *conv = ucv_to_string(NULL, key);
+    if (!conv)
+        return false;
+    bool ok = ucv_object_delete(obj, conv);
+    free(conv);
+    return ok;
+#endif
+}
+
+uc_shim_object_iter_t *uc_shim_object_iter_new(uc_value_t *obj) {
+    if (ucv_type(obj) != UC_OBJECT)
+        return NULL;
+
+    uc_shim_object_iter_t *it = calloc(1, sizeof(*it));
+    if (!it)
+        return NULL;
+
+#ifdef UCODE_HAS_OBJECT_ITER
+    if (!uc_object_iterator_init(&it->iter, obj)) {
+        free(it);
+        return NULL;
+    }
+#else
+    uc_object_t *uobj = (uc_object_t *)obj;
+    it->cur = uobj->table ? uobj->table->head : NULL;
+    it->next = it->cur ? it->cur->next : NULL;
+#endif
+    return it;
+}
+
+/* Returns OWNED references in *out_key and *out_val on true. */
+bool uc_shim_object_iter_next(uc_shim_object_iter_t *it, uc_value_t **out_key, uc_value_t **out_val) {
+    if (!it)
+        return false;
+
+#ifdef UCODE_HAS_OBJECT_ITER
+    uc_value_t *k = NULL;
+    uc_value_t *v = NULL;
+    if (!uc_object_iterator_next(&it->iter, &k, &v))
+        return false;
+    *out_key = ucv_get(k);
+    *out_val = ucv_get(v);
+    return true;
+#else
+    if (!it->cur)
+        return false;
+    struct lh_entry *e = it->cur;
+    it->cur = it->next;
+    it->next = it->cur ? it->cur->next : NULL;
+    const char *kstr = (const char *)lh_entry_k(e);
+    uc_value_t *v = (uc_value_t *)lh_entry_v(e);
+    *out_key = ucv_string_new(kstr ? kstr : "");
+    *out_val = ucv_get(v);
+    return true;
+#endif
+}
+
+void uc_shim_object_iter_free(uc_shim_object_iter_t *it) {
+    if (!it)
+        return;
+#ifdef UCODE_HAS_OBJECT_ITER
+    uc_object_iterator_finish(&it->iter);
+#endif
+    free(it);
 }

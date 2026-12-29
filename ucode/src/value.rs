@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 use std::ptr;
 
 use ucode_sys as sys;
@@ -368,7 +367,7 @@ impl<'vm> Value<'vm> {
                 let key_uv =
                     sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
                 let mut exists = false;
-                let val = sys::ucv_object_lookup(self.raw, key_uv, &mut exists);
+                let val = sys::uc_shim_object_lookup(self.raw, key_uv, &mut exists);
                 sys::ucv_put(key_uv);
                 if exists {
                     Some(Value::from_borrowed(self.vm_ptr, val))
@@ -394,8 +393,8 @@ impl<'vm> Value<'vm> {
                 let key_uv =
                     sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
                 let val_uv = value.into_raw();
-                // ucv_object_set takes ownership of key_uv and val_uv on success only.
-                let ok = sys::ucv_object_set(self.raw, key_uv, val_uv);
+                // uc_shim_object_set takes ownership of key_uv and val_uv on success only.
+                let ok = sys::uc_shim_object_set(self.raw, key_uv, val_uv);
                 if !ok {
                     sys::ucv_put(key_uv);
                     sys::ucv_put(val_uv);
@@ -414,29 +413,26 @@ impl<'vm> Value<'vm> {
             with_vm_lock(self.vm_ptr, || {
                 let key_uv =
                     sys::ucv_string_new_length(key.as_ptr() as *const libc::c_char, key.len());
-                let ok = sys::ucv_object_unset(self.raw, key_uv);
+                let ok = sys::uc_shim_object_unset(self.raw, key_uv);
                 sys::ucv_put(key_uv);
                 ok
             })
         }
     }
 
-    /// Iterate over `(key, value)` pairs of a `UC_OBJECT` using `libucode`'s native
-    /// `uc_object_iterator_t`.
+    /// Iterate over `(key, value)` pairs of a `UC_OBJECT`.
     pub fn object_iter(&self) -> Option<ObjectIter<'_, 'vm>> {
         if !self.is_object() {
             return None;
         }
         unsafe {
             with_vm_lock(self.vm_ptr, || {
-                // Box the iterator so its address is stable while linked into `obj->iterators`.
-                let mut iter_box = Box::new(MaybeUninit::<sys::uc_object_iterator_t>::zeroed());
-                let ptr = sys::uc_object_iterator_init(iter_box.as_mut_ptr(), self.raw);
-                if ptr.is_null() {
+                let iter = sys::uc_shim_object_iter_new(self.raw);
+                if iter.is_null() {
                     return None;
                 }
                 Some(ObjectIter {
-                    iter: iter_box,
+                    iter,
                     vm_ptr: self.vm_ptr,
                     _owner: PhantomData,
                 })
@@ -482,11 +478,8 @@ impl fmt::Debug for Value<'_> {
 }
 
 /// Iterator over `(key, value)` pairs of a `ucode` object.
-///
-/// The underlying `uc_object_iterator_t` is heap-pinned in a `Box` because `libucode`
-/// links active iterators into an intrusive singly-linked list on `uc_object_t`.
 pub struct ObjectIter<'a, 'vm> {
-    iter: Box<MaybeUninit<sys::uc_object_iterator_t>>,
+    iter: *mut sys::uc_shim_object_iter_t,
     vm_ptr: *const sys::uc_vm_t,
     _owner: PhantomData<&'a Value<'vm>>,
 }
@@ -499,10 +492,10 @@ impl<'a, 'vm> Iterator for ObjectIter<'a, 'vm> {
             with_vm_lock(self.vm_ptr, || {
                 let mut key: *mut sys::uc_value_t = ptr::null_mut();
                 let mut val: *mut sys::uc_value_t = ptr::null_mut();
-                if sys::uc_object_iterator_next(self.iter.as_mut_ptr(), &mut key, &mut val) {
+                if sys::uc_shim_object_iter_next(self.iter, &mut key, &mut val) {
                     Some((
-                        Value::from_borrowed(self.vm_ptr, key),
-                        Value::from_borrowed(self.vm_ptr, val),
+                        Value::from_owned(self.vm_ptr, key),
+                        Value::from_owned(self.vm_ptr, val),
                     ))
                 } else {
                     None
@@ -516,7 +509,7 @@ impl Drop for ObjectIter<'_, '_> {
     fn drop(&mut self) {
         unsafe {
             with_vm_lock(self.vm_ptr, || {
-                sys::uc_object_iterator_finish(self.iter.as_mut_ptr());
+                sys::uc_shim_object_iter_free(self.iter);
             });
         }
     }

@@ -43,7 +43,7 @@ impl Default for VmConfig {
             lstrip_blocks: false,
             trim_blocks: false,
             load_stdlib: true,
-            gc_interval: Some(sys::UC_GC_DEFAULT_INTERVAL as u16),
+            gc_interval: Some(unsafe { sys::uc_shim_gc_default_interval() }),
             module_search_paths: Vec::new(),
         }
     }
@@ -282,7 +282,7 @@ impl Drop for VmInner {
             *guard = None;
         }
         unsafe {
-            (*self.vm_ptr()).reserved = ptr::null_mut();
+            sys::uc_shim_vm_set_reserved(self.vm_ptr(), ptr::null_mut());
             // Free the VM first while `config` and `restype_names` are still alive.
             sys::uc_vm_free(self.vm_ptr());
             let c = &mut *self.config_ptr();
@@ -351,7 +351,7 @@ impl<'vm> Context<'vm> {
 
     fn clone_vm_inner(&self) -> VmRc<VmInner> {
         unsafe {
-            let ptr = (*self.vm_ptr).reserved as *const VmInner;
+            let ptr = sys::uc_shim_vm_get_reserved(self.vm_ptr) as *const VmInner;
             assert!(
                 !ptr.is_null(),
                 "VmInner pointer missing from uc_vm_t.reserved"
@@ -439,7 +439,9 @@ impl<'vm> Context<'vm> {
 
     #[inline]
     pub fn object_with_capacity(&self, size: usize) -> Value<'_> {
-        unsafe { Value::from_owned(self.vm_ptr, sys::ucv_object_new_size(self.vm_ptr, size)) }
+        unsafe {
+            Value::from_owned(self.vm_ptr, sys::uc_shim_object_new_size(self.vm_ptr, size))
+        }
     }
 
     /// Serialize a Rust value directly into a `ucode` [`Value`].
@@ -538,7 +540,10 @@ impl Vm {
         // Store a non-owning pointer to VmInner in `uc_vm_t.reserved` (unused by libucode)
         // so `Context::root` and `with_vm_lock` can access `VmInner` from C trampolines and `Value`.
         unsafe {
-            (*inner.vm_ptr()).reserved = vm_rc_as_ptr(&inner) as *mut libc::c_void;
+            sys::uc_shim_vm_set_reserved(
+                inner.vm_ptr(),
+                vm_rc_as_ptr(&inner) as *mut libc::c_void,
+            );
         }
         Self {
             inner,
@@ -715,7 +720,7 @@ impl Vm {
 
             let mut err_ptr: *mut libc::c_char = ptr::null_mut();
             let prog = sys::uc_compile(self.inner.config_ptr(), src, &mut err_ptr);
-            sys::uc_source_put(src);
+            sys::uc_shim_source_put(src);
 
             if prog.is_null() {
                 let msg = if err_ptr.is_null() {
@@ -738,7 +743,7 @@ impl Vm {
 
             match status {
                 sys::STATUS_OK => {
-                    sys::uc_program_put(prog);
+                    sys::uc_shim_program_put(prog);
                     Ok(Value::from_owned(vm_ptr, retval))
                 }
                 sys::STATUS_EXIT => {
@@ -750,7 +755,7 @@ impl Vm {
                         sys::ucv_put(retval);
                         (*vm_ptr).arg.s32
                     };
-                    sys::uc_program_put(prog);
+                    sys::uc_shim_program_put(prog);
                     Err(Error::Exit(code))
                 }
                 status if sys::uc_shim_status_is_break(status) => {
@@ -758,13 +763,13 @@ impl Vm {
                     // STATUS_BREAK leaves interrupted callframes and stack slots behind for
                     // debugger resume; unwind them cleanly so subsequent eval() calls work.
                     sys::uc_shim_reset_after_break(vm_ptr);
-                    sys::uc_program_put(prog);
+                    sys::uc_shim_program_put(prog);
                     Err(Error::Break)
                 }
                 _ => {
                     sys::ucv_put(retval);
                     let ex = Exception::from_vm(vm_ptr);
-                    sys::uc_program_put(prog);
+                    sys::uc_shim_program_put(prog);
                     Err(Error::Exception(ex))
                 }
             }

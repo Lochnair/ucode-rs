@@ -109,7 +109,7 @@ impl<'vm> Serializer<'vm> {
         unsafe {
             Value::from_owned(
                 self.vm_ptr,
-                ucode_sys::ucv_object_new_size(self.vm_ptr, size),
+                ucode_sys::uc_shim_object_new_size(self.vm_ptr, size),
             )
         }
     }
@@ -368,7 +368,10 @@ impl<'vm> SerializeTupleVariant for TupleVariantSerializer<'vm> {
 
     fn end(self) -> Result<Value<'vm>> {
         let outer = unsafe {
-            Value::from_owned(self.vm_ptr, ucode_sys::ucv_object_new_size(self.vm_ptr, 1))
+            Value::from_owned(
+                self.vm_ptr,
+                ucode_sys::uc_shim_object_new_size(self.vm_ptr, 1),
+            )
         };
         outer.object_set(self.variant, self.arr);
         Ok(outer)
@@ -402,7 +405,7 @@ impl<'vm> SerializeMap for MapSerializer<'vm> {
         unsafe {
             let key_raw = key.into_raw();
             let val_raw = val.into_raw();
-            let ok = ucode_sys::ucv_object_set(self.obj.as_raw(), key_raw, val_raw);
+            let ok = ucode_sys::uc_shim_object_set(self.obj.as_raw(), key_raw, val_raw);
             if !ok {
                 ucode_sys::ucv_put(key_raw);
                 ucode_sys::ucv_put(val_raw);
@@ -463,7 +466,10 @@ impl<'vm> SerializeStructVariant for StructVariantSerializer<'vm> {
 
     fn end(self) -> Result<Value<'vm>> {
         let outer = unsafe {
-            Value::from_owned(self.vm_ptr, ucode_sys::ucv_object_new_size(self.vm_ptr, 1))
+            Value::from_owned(
+                self.vm_ptr,
+                ucode_sys::uc_shim_object_new_size(self.vm_ptr, 1),
+            )
         };
         outer.object_set(self.variant, self.obj);
         Ok(outer)

@@ -87,7 +87,7 @@ impl VmLock {
 pub(crate) unsafe fn with_vm_lock<R>(vm_ptr: *const sys::uc_vm_t, f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "send")]
     {
-        let inner_ptr = (*vm_ptr).reserved as *const crate::vm::VmInner;
+        let inner_ptr = sys::uc_shim_vm_get_reserved(vm_ptr) as *const crate::vm::VmInner;
         debug_assert!(!inner_ptr.is_null(), "VmInner missing from uc_vm_t.reserved");
         let _guard = (*inner_ptr).lock();
         f()

@@ -34,18 +34,34 @@ fn main() {
         }
     }
 
-    // Detect optional newer libucode APIs (e.g. uc_vm_break_request was added after OpenWrt 25.12).
+    // Detect optional newer libucode APIs (OpenWrt 25.12 / 24.10 vs upstream main).
     let has_break = paths.include_dirs.iter().any(|inc| {
         std::fs::read_to_string(inc.join("ucode/vm.h"))
             .map(|s| s.contains("uc_vm_break_request"))
             .unwrap_or(false)
     });
+    let has_object_iter = paths.include_dirs.iter().any(|inc| {
+        std::fs::read_to_string(inc.join("ucode/types.h"))
+            .map(|s| s.contains("uc_object_iterator_t"))
+            .unwrap_or(false)
+    });
+    let has_reserved = paths.include_dirs.iter().any(|inc| {
+        std::fs::read_to_string(inc.join("ucode/types.h"))
+            .map(|s| s.contains("void *reserved;"))
+            .unwrap_or(false)
+    });
 
-    // Compile the tiny C shim for static inline helpers and non-variadic exception raising.
+    // Compile the tiny C shim for static inline helpers and version-compat wrappers.
     let mut cc_build = cc::Build::new();
     cc_build.file("src/shim.c");
     if has_break {
         cc_build.define("UCODE_HAS_BREAK", None);
+    }
+    if has_object_iter {
+        cc_build.define("UCODE_HAS_OBJECT_ITER", None);
+    }
+    if has_reserved {
+        cc_build.define("UCODE_HAS_RESERVED", None);
     }
     for inc in &paths.include_dirs {
         cc_build.include(inc);
