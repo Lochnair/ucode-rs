@@ -29,14 +29,8 @@ pub trait UserData: Sized + 'static {
 }
 
 enum MethodKind<T> {
-    Immutable(
-        Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T, &[Value<'ctx>]) -> Result<Value<'ctx>>>,
-    ),
-    Mutable(
-        Box<
-            dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T, &[Value<'ctx>]) -> Result<Value<'ctx>>,
-        >,
-    ),
+    Immutable(Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>>>),
+    Mutable(Box<dyn for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>>>),
 }
 
 /// Builder for registering methods on a [`UserData`] type.
@@ -54,8 +48,7 @@ impl<T> UserDataMethods<T> {
     /// Register a method that borrows `&T` immutably.
     pub fn add_method<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &T, &[Value<'ctx>]) -> Result<Value<'ctx>>
-            + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &T) -> Result<Value<'ctx>> + 'static,
     {
         self.methods
             .insert(name.into(), MethodKind::Immutable(Box::new(f)));
@@ -67,8 +60,7 @@ impl<T> UserDataMethods<T> {
     /// converted into a `ucode` runtime exception.
     pub fn add_method_mut<F>(&mut self, name: impl Into<String>, f: F)
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &mut T, &[Value<'ctx>]) -> Result<Value<'ctx>>
-            + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>, &mut T) -> Result<Value<'ctx>> + 'static,
     {
         self.methods
             .insert(name.into(), MethodKind::Mutable(Box::new(f)));
@@ -173,12 +165,7 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
             Error::runtime(format!("unknown method `{method_name}` on `{type_name}`"))
         })?;
 
-        let mut ctx = Context::from_raw(vm_ptr);
-        let mut args = Vec::with_capacity(nargs);
-        for i in 0..nargs {
-            let raw_arg = sys::uc_shim_fn_arg(vm_ptr, nargs, i);
-            args.push(Value::from_borrowed(vm_ptr, raw_arg));
-        }
+        let mut ctx = Context::from_raw(vm_ptr, nargs);
 
         let val = match method {
             MethodKind::Immutable(f) => {
@@ -187,7 +174,7 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
                         "cannot immutably borrow `{type_name}`: already mutably borrowed"
                     ))
                 })?;
-                f(&mut ctx, &*borrowed, &args)?
+                f(&mut ctx, &*borrowed)?
             }
             MethodKind::Mutable(f) => {
                 let mut borrowed = ud_box.data.try_borrow_mut().map_err(|_| {
@@ -195,7 +182,7 @@ unsafe extern "C" fn userdata_method_trampoline<T: UserData>(
                         "cannot mutably borrow `{type_name}`: already borrowed (re-entrant call)"
                     ))
                 })?;
-                f(&mut ctx, &mut *borrowed, &args)?
+                f(&mut ctx, &mut *borrowed)?
             }
         };
         val.assert_same_vm(vm_ptr);

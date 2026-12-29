@@ -207,6 +207,7 @@ impl VmInner {
 impl Drop for VmInner {
     fn drop(&mut self) {
         unsafe {
+            (*self.vm_ptr()).reserved = ptr::null_mut();
             // Free the VM first while `config` and `restype_names` are still alive.
             sys::uc_vm_free(self.vm_ptr());
             let c = &mut *self.config_ptr();
@@ -219,23 +220,90 @@ impl Drop for VmInner {
 /// An exclusive handle to an active `uc_vm_t` used inside Rust callbacks and from
 /// [`Vm::ctx`].
 ///
-/// Value-constructing methods borrow `&self`, while [`Context::call`] requires `&mut self`.
-/// This guarantees at compile time that no unrooted [`Value`] created from `Context` can
-/// survive across a `ucode` call or garbage collection cycle.
+/// Both argument accessors ([`Context::arg`], [`Context::args`]) and value constructors
+/// borrow `&self`, while [`Context::call`] requires `&mut self` and takes [`RootedValue`]
+/// handles. This guarantees at compile time that no unrooted [`Value`] (including children
+/// extracted from callback arguments) can survive across a `ucode` call or GC cycle.
 ///
 /// `!Send` and `!Sync`.
 pub struct Context<'vm> {
     pub(crate) vm_ptr: *mut sys::uc_vm_t,
+    pub(crate) nargs: usize,
     pub(crate) _marker: PhantomData<(&'vm mut (), *const ())>,
 }
 
 impl<'vm> Context<'vm> {
     #[inline]
-    pub(crate) unsafe fn from_raw(vm_ptr: *mut sys::uc_vm_t) -> Self {
+    pub(crate) unsafe fn from_raw(vm_ptr: *mut sys::uc_vm_t, nargs: usize) -> Self {
         Self {
             vm_ptr,
+            nargs,
             _marker: PhantomData,
         }
+    }
+
+    /// Number of arguments passed to the current Rust callback (`0` outside callbacks).
+    #[inline]
+    pub fn arg_count(&self) -> usize {
+        self.nargs
+    }
+
+    /// Fetch the `i`-th argument passed to the current Rust callback, borrowing `&self`.
+    ///
+    /// Returns `None` if `i >= self.arg_count()`.
+    #[inline]
+    pub fn arg(&self, i: usize) -> Option<Value<'_>> {
+        if i >= self.nargs {
+            return None;
+        }
+        unsafe {
+            let raw = sys::uc_shim_fn_arg(self.vm_ptr, self.nargs, i);
+            Some(Value::from_borrowed(self.vm_ptr, raw))
+        }
+    }
+
+    /// Collect all arguments passed to the current Rust callback, borrowing `&self`.
+    pub fn args(&self) -> Vec<Value<'_>> {
+        (0..self.nargs)
+            .map(|i| unsafe {
+                let raw = sys::uc_shim_fn_arg(self.vm_ptr, self.nargs, i);
+                Value::from_borrowed(self.vm_ptr, raw)
+            })
+            .collect()
+    }
+
+    fn clone_vm_inner(&self) -> Rc<VmInner> {
+        unsafe {
+            let ptr = (*self.vm_ptr).reserved as *const VmInner;
+            assert!(
+                !ptr.is_null(),
+                "VmInner pointer missing from uc_vm_t.reserved"
+            );
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr)
+        }
+    }
+
+    /// Root a [`Value`] so it survives [`Context::call`] and garbage collection.
+    ///
+    /// # Panics
+    /// Panics if `value` belongs to a different [`Vm`].
+    pub fn root(&self, value: &Value<'_>) -> RootedValue {
+        value.assert_same_vm(self.vm_ptr);
+        RootedValue::new(self.clone_vm_inner(), value.as_raw())
+    }
+
+    /// Borrow a [`RootedValue`] as a short-lived [`Value`] tied to this `Context`.
+    ///
+    /// # Panics
+    /// Panics if `rooted` belongs to a different [`Vm`].
+    pub fn unroot(&self, rooted: &RootedValue) -> Value<'_> {
+        assert_eq!(
+            rooted.vm.vm_ptr(),
+            self.vm_ptr,
+            "RootedValue belongs to a different Vm instance"
+        );
+        unsafe { Value::from_borrowed(self.vm_ptr, rooted.raw) }
     }
 
     #[inline]
@@ -313,26 +381,39 @@ impl<'vm> Context<'vm> {
         unsafe { Value::from_borrowed(self.vm_ptr, sys::uc_vm_scope_get(self.vm_ptr)) }
     }
 
-    /// Invoke a callable `ucode` value with the given arguments.
+    /// Invoke a rooted callable `ucode` value with the given rooted arguments.
     ///
-    /// Requires `&mut self` so unrooted [`Value`] handles created from this `Context` cannot
-    /// be held across a call or GC cycle. Callback `args` remain valid because `libucode`
-    /// roots all callframe arguments on `vm->stack` for the duration of the native call.
+    /// Requires `&mut self` and [`RootedValue`] handles so no unrooted [`Value`] (including
+    /// children extracted from callback arguments) can be held across a call or GC cycle.
     ///
     /// # Panics
     /// Panics if `func` or any element of `args` belongs to a different [`Vm`].
-    pub fn call(&mut self, func: &Value<'_>, args: &[Value<'_>]) -> Result<Value<'_>> {
-        func.assert_same_vm(self.vm_ptr);
-        for arg in args {
-            arg.assert_same_vm(self.vm_ptr);
-        }
-        if !func.is_callable() {
-            return Err(Error::NotCallable(func.type_name().to_string()));
+    pub fn call(&mut self, func: &RootedValue, args: &[&RootedValue]) -> Result<Value<'_>> {
+        assert_eq!(
+            func.vm.vm_ptr(),
+            self.vm_ptr,
+            "RootedValue belongs to a different Vm instance"
+        );
+        for a in args {
+            assert_eq!(
+                a.vm.vm_ptr(),
+                self.vm_ptr,
+                "RootedValue belongs to a different Vm instance"
+            );
         }
         unsafe {
-            sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(func.as_raw()));
-            for arg in args {
-                sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(arg.as_raw()));
+            if !sys::uc_shim_is_callable(func.raw) {
+                let tn = sys::ucv_typename(func.raw);
+                let name = if tn.is_null() {
+                    "unknown".to_string()
+                } else {
+                    CStr::from_ptr(tn).to_string_lossy().into_owned()
+                };
+                return Err(Error::NotCallable(name));
+            }
+            sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(func.raw));
+            for a in args {
+                sys::uc_vm_stack_push(self.vm_ptr, sys::ucv_get(a.raw));
             }
             let ex = sys::uc_vm_call(self.vm_ptr, false, args.len());
             if ex != sys::EXCEPTION_NONE {
@@ -363,9 +444,13 @@ impl Vm {
 
     /// Create a new `ucode` VM with custom configuration.
     pub fn with_config(config: VmConfig) -> Self {
-        Self {
-            inner: Rc::new(VmInner::new(config)),
+        let inner = Rc::new(VmInner::new(config));
+        // Store a non-owning pointer to VmInner in `uc_vm_t.reserved` (unused by libucode)
+        // so `Context::root` can root values from inside C callback trampolines.
+        unsafe {
+            (*inner.vm_ptr()).reserved = Rc::as_ptr(&inner) as *mut libc::c_void;
         }
+        Self { inner }
     }
 
     /// Serialize a Rust value directly into a `ucode` [`Value`].
@@ -392,7 +477,7 @@ impl Vm {
     /// Takes `&mut self` so no unrooted [`Value<'vm>`] can be held across [`Context::call`].
     #[inline]
     pub fn ctx(&mut self) -> Context<'_> {
-        unsafe { Context::from_raw(self.inner.vm_ptr()) }
+        unsafe { Context::from_raw(self.inner.vm_ptr(), 0) }
     }
 
     /// Root a short-lived [`Value`] so it survives garbage collection and VM execution.

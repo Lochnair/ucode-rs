@@ -15,7 +15,7 @@ use crate::vm::{Context, Vm};
 pub(crate) const RUST_CLOSURE_TYPE: &CStr = c"__ucode_rs_closure__";
 
 pub(crate) type CallbackFn<'a> =
-    Box<dyn for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'a>;
+    Box<dyn for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'a>;
 
 struct ClosureBox {
     inner: RefCell<CallbackFn<'static>>,
@@ -87,17 +87,12 @@ unsafe extern "C" fn closure_trampoline(
     let closure_box = &*(data as *const ClosureBox);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let mut ctx = Context::from_raw(vm_ptr);
-        let mut args = Vec::with_capacity(nargs);
-        for i in 0..nargs {
-            let raw_arg = sys::uc_shim_fn_arg(vm_ptr, nargs, i);
-            args.push(Value::from_borrowed(vm_ptr, raw_arg));
-        }
+        let mut ctx = Context::from_raw(vm_ptr, nargs);
 
         let Ok(mut f) = closure_box.inner.try_borrow_mut() else {
             return Err(Error::runtime("re-entrant call to Rust closure"));
         };
-        let val = f(&mut ctx, &args)?;
+        let val = f(&mut ctx)?;
         val.assert_same_vm(vm_ptr);
         Ok(val.into_raw())
     }));
@@ -164,7 +159,7 @@ impl Vm {
     /// bytecode overhead.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
@@ -175,7 +170,7 @@ impl Vm {
     /// and converted into a `ucode` runtime exception rather than causing aliased `&mut` UB.
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'static,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'static,
     {
         self.create_closure_box(Box::new(f))
     }
@@ -212,7 +207,7 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// Wrap a non-`'static` `Fn` closure borrowing `'env` as a callable `ucode` value.
     pub fn create_function<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> Fn(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'env,
+        F: for<'ctx> Fn(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'env,
     {
         self.create_function_mut(f)
     }
@@ -223,7 +218,7 @@ impl<'vm, 'env> Scope<'vm, 'env> {
     /// returns, it raises a `ucode` runtime exception (`"scoped Rust callback called after scope expired"`).
     pub fn create_function_mut<F>(&self, f: F) -> Value<'_>
     where
-        F: for<'ctx> FnMut(&'ctx mut Context<'_>, &[Value<'ctx>]) -> Result<Value<'ctx>> + 'env,
+        F: for<'ctx> FnMut(&'ctx mut Context<'_>) -> Result<Value<'ctx>> + 'env,
     {
         let boxed: CallbackFn<'env> = Box::new(f);
         // SAFETY: We erase `'env` to `'static` only to store the closure inside an Rc slot
@@ -234,14 +229,14 @@ impl<'vm, 'env> Scope<'vm, 'env> {
         self.slots.borrow_mut().push(Rc::clone(&slot));
 
         let slot_for_cb = Rc::clone(&slot);
-        let wrapper: CallbackFn<'static> = Box::new(move |ctx, args| {
+        let wrapper: CallbackFn<'static> = Box::new(move |ctx| {
             let mut guard = slot_for_cb
                 .try_borrow_mut()
                 .map_err(|_| Error::runtime("re-entrant call to scoped Rust callback"))?;
             let cb = guard
                 .as_mut()
                 .ok_or_else(|| Error::runtime("scoped Rust callback called after scope expired"))?;
-            cb(ctx, args)
+            cb(ctx)
         });
 
         self.vm.create_closure_box(wrapper)

@@ -345,15 +345,15 @@ fn test_rooted_value_outlives_vm_drop() {
 fn test_rust_closures_and_call_rooted() {
     let mut vm = Vm::new();
 
-    let add = vm.create_function(|ctx, args| {
-        let a = args.first().and_then(Value::as_i64).unwrap_or(0);
-        let b = args.get(1).and_then(Value::as_i64).unwrap_or(0);
+    let add = vm.create_function(|ctx| {
+        let a = ctx.arg(0).and_then(|v| v.as_i64()).unwrap_or(0);
+        let b = ctx.arg(1).and_then(|v| v.as_i64()).unwrap_or(0);
         Ok(ctx.i64(a + b))
     });
     vm.set_global("rust_add", add);
 
     let mut counter = 0i64;
-    let inc = vm.create_function_mut(move |ctx, _args| {
+    let inc = vm.create_function_mut(move |ctx| {
         counter += 1;
         Ok(ctx.i64(counter))
     });
@@ -375,7 +375,7 @@ fn test_rust_closures_and_call_rooted() {
 #[test]
 fn test_panic_in_callback_becomes_ucode_exception() {
     let mut vm = Vm::new();
-    let boom = vm.create_function(|_ctx, _args| -> ucode::Result<Value<'_>> {
+    let boom = vm.create_function(|_ctx| -> ucode::Result<Value<'_>> {
         panic!("kaboom from rust");
     });
     vm.set_global("boom", boom);
@@ -405,11 +405,11 @@ fn test_panic_in_callback_becomes_ucode_exception() {
 fn test_reentrant_fn_mut_returns_borrow_conflict_error() {
     let mut vm = Vm::new();
     let mut calls = 0i64;
-    let reentrant = vm.create_function_mut(move |ctx, args| {
+    let reentrant = vm.create_function_mut(move |ctx| {
         calls += 1;
-        if let Some(cb) = args.first() {
+        if let Some(cb) = ctx.arg(0).map(|v| ctx.root(&v)) {
             // Re-enter ucode which calls back into this same FnMut!
-            return ctx.call(cb, &[]);
+            return ctx.call(&cb, &[]);
         }
         Ok(ctx.i64(calls))
     });
@@ -452,20 +452,21 @@ impl UserData for Counter {
     }
 
     fn methods(methods: &mut UserDataMethods<Self>) {
-        methods.add_method("get", |ctx, this, _args| Ok(ctx.i64(this.value)));
-        methods.add_method_mut("add", |ctx, this, args| {
-            let delta = args.first().and_then(Value::as_i64).unwrap_or(1);
+        methods.add_method("get", |ctx, this| Ok(ctx.i64(this.value)));
+        methods.add_method_mut("add", |ctx, this| {
+            let delta = ctx.arg(0).and_then(|v| v.as_i64()).unwrap_or(1);
             this.value += delta;
             Ok(ctx.i64(this.value))
         });
-        methods.add_method_mut("with_callback", |ctx, this, args| {
+        methods.add_method_mut("with_callback", |ctx, this| {
             this.value += 1;
-            let cb = args
-                .first()
+            let cb = ctx
+                .arg(0)
+                .map(|v| ctx.root(&v))
                 .ok_or_else(|| Error::type_error("missing callback"))?;
-            ctx.call(cb, &[])
+            ctx.call(&cb, &[])
         });
-        methods.add_method("explode", |_ctx, _this, _args| {
+        methods.add_method("explode", |_ctx, _this| {
             panic!("userdata panic");
         });
     }
@@ -549,8 +550,8 @@ fn test_vm_scope_borrows_stack_and_rejects_escaped_callbacks() {
     let prefix = String::from("item:");
 
     let out: String = vm.scope(|scope| {
-        let accumulate = scope.create_function_mut(|ctx, args| {
-            let n = args.first().and_then(Value::as_i64).unwrap_or(0);
+        let accumulate = scope.create_function_mut(|ctx| {
+            let n = ctx.arg(0).and_then(|v| v.as_i64()).unwrap_or(0);
             sum += n;
             Ok(ctx.string(&format!("{prefix}{sum}")))
         });
@@ -700,13 +701,55 @@ fn test_callback_calls_ucode_with_gc_and_cyclic_objects() {
         .eval_rooted("let c = { tag: 'alive' }; c.self = c; c")
         .unwrap();
 
-    let invoker = vm.create_function(|ctx, args| {
-        let cb = args
-            .first()
+    let invoker = vm.create_function(|ctx| {
+        let cb = ctx
+            .arg(0)
+            .map(|v| ctx.root(&v))
             .ok_or_else(|| Error::type_error("missing callback"))?;
-        ctx.call(cb, &args[1..])
+        let rooted_args: Vec<_> = (1..ctx.arg_count())
+            .map(|i| ctx.root(&ctx.arg(i).unwrap()))
+            .collect();
+        let arg_refs: Vec<&_> = rooted_args.iter().collect();
+        ctx.call(&cb, &arg_refs)
     });
     vm.set_global("invoke_cb", invoker);
+
+    // Also test the exact adversarial child-extraction + delete + gc() scenario:
+    // extract a cyclic child from args[0], root it via `ctx.root`, let `cb` delete
+    // `args[0].child` and run `gc()`, and verify the rooted child survives intact!
+    let extract_and_call = vm.create_function(|ctx| {
+        let child = {
+            let parent = ctx
+                .arg(0)
+                .ok_or_else(|| Error::type_error("missing parent"))?;
+            let c = parent
+                .object_get("child")
+                .ok_or_else(|| Error::type_error("missing child"))?;
+            ctx.root(&c)
+        };
+        let cb = ctx
+            .arg(1)
+            .map(|v| ctx.root(&v))
+            .ok_or_else(|| Error::type_error("missing callback"))?;
+        ctx.call(&cb, &[])?;
+        let survived = ctx.unroot(&child);
+        Ok(survived.object_get("secret").unwrap_or_else(|| ctx.null()))
+    });
+    vm.set_global("extract_and_call", extract_and_call);
+
+    let secret: String = vm
+        .eval_into(
+            r#"
+            let parent = { child: { secret: 'still-alive' } };
+            parent.child.self = parent.child;
+            extract_and_call(parent, function() {
+                delete parent.child;
+                gc();
+            })
+            "#,
+        )
+        .unwrap();
+    assert_eq!(secret, "still-alive");
 
     let res: i64 = vm
         .eval_into(
