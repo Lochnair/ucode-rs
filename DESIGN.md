@@ -29,3 +29,18 @@ This document summarizes the key architectural decisions made after auditing the
 
 - `Scope<'vm, 'env>` is invariant in `'env` (`PhantomData<fn(&'env ()) -> &'env ()>`).
 - Each scoped closure is stored in a detachable `Rc<RefCell<Option<CallbackFn<'static>>>>` tracked by `Scope`. `Scope::drop` drains slots in reverse (LIFO) order and clears every slot to `None` before `'env` ends (aborting if `try_borrow_mut()` ever fails), so any callback stashed in `global` raises an expired-scope `ucode` exception instead of dangling.
+
+## 6. Opt-In `send` Feature (`sync.rs`)
+
+- Disabled by default so single-threaded builds pay zero locking/atomic overhead (`Rc<VmInner>`, no-op `VmLock`, unconstrained `MaybeSend`, no `parking_lot` dependency).
+- When `feature = "send"` is enabled:
+  - `VmRc<T>` switches from `Rc<T>` to `Arc<T>` (kept consistent with `uc_vm_t.reserved` via `vm_rc_as_ptr` / `vm_rc_clone_from_raw`).
+  - `VmLock` wraps `parking_lot::ReentrantMutex<()>` so `Vm` operations (`eval`, `gc`, `call_rooted`, `set_global`, etc.), `Value` operations (including `Drop` / `Clone` refcount updates), and `RootedValue` root-table mutations serialize cleanly even when Thread B drops a `RootedValue` while Thread A executes `eval`, while still allowing Rust callbacks on Thread A to re-entrantly create/drop `RootedValue`s without deadlocking.
+  - `MaybeSend` requires `Send` on `UserData`, closures, `UserDataMethods`, and `Scope` callbacks (`ScopeSlot` switches to `Arc<parking_lot::Mutex<Option<...>>>`).
+  - `Vm` and `RootedValue` are `Send` + `!Sync` (via `PhantomData<Cell<()>>`); `Value<'vm>` and `Context<'vm>` remain `!Send` + `!Sync`.
+
+## 7. Thread-Safe `BreakHandle` & `STATUS_BREAK` Unwind
+
+- Auditing `vm.c` revealed two important details about `uc_vm_break_request`:
+  1. `uc_vm_break_request(vm)` sets `vm->break_requested = true` and writes 1 byte to the non-blocking `vm->break_notifyfd[1]` pipe. To avoid blocking on VM execution *and* prevent a teardown race with `uc_vm_break_cleanup` / `uc_vm_free`, `BreakHandle` holds an `Arc<BreakState>` whose tiny `Mutex<Option<*mut uc_vm_t>>` is only locked briefly during `request_break()` and cleared to `None` at the very start of `VmInner::drop`. (Note: upstream `libucode` declares `vm->break_requested` as a plain `bool` rather than `_Atomic bool`, which is naturally atomic at the hardware level on x86-64/ARM64.)
+  2. `STATUS_BREAK` in `uc_vm_execute` is designed for debugger pause/resume (`uc_vm_resume`) and leaves the interrupted callframes, open upvalues, and stack slots intact. Returning `Error::Break` without unwinding would cause subsequent `Vm::eval` calls to return into the interrupted frame. `uc_shim_reset_after_break` in `ucode-sys/src/shim.c` closes open upvalues, releases all interrupted callframes and stack entries, clears `break_requested`, and drains `break_notifyfd[0]` so subsequent `eval()` calls start from a clean VM state with zero leaks.

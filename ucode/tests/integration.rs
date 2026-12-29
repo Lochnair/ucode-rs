@@ -792,3 +792,172 @@ fn test_callback_calls_ucode_with_gc_and_cyclic_objects() {
         );
     }
 }
+
+// ============================================================================
+// 10. BreakHandle watchdog interruption (available in all feature configs)
+// ============================================================================
+
+#[test]
+fn test_break_handle_send_sync_traits() {
+    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+    assert_send_sync_clone::<ucode::BreakHandle>();
+}
+
+#[test]
+fn test_break_handle_interrupts_runaway_script_and_recovers() {
+    let break_handle = {
+        let mut vm = Vm::new();
+        let bh = vm.break_handle();
+
+        // Interrupt a nested infinite loop with open upvalues from a watchdog thread.
+        let bh_watchdog = bh.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            bh_watchdog.request_break();
+        });
+
+        let err = vm
+            .eval(
+                r#"
+                function inner(x) {
+                    let captured = x + 1;
+                    let fn = () => captured;
+                    while (true) { fn(); }
+                }
+                function outer() {
+                    return inner(41);
+                }
+                outer();
+                "#,
+            )
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, Error::Break);
+
+        // Follow-up evals MUST succeed cleanly after STATUS_BREAK unwind.
+        let sum: i64 = vm.eval_into("1 + 1").unwrap();
+        assert_eq!(sum, 2);
+
+        bh
+    };
+
+    // Calling request_break() after Vm has been dropped must be a safe no-op.
+    break_handle.request_break();
+    break_handle.request_break();
+}
+
+// ============================================================================
+// 11. Opt-in `send` feature tests
+// ============================================================================
+
+#[cfg(feature = "send")]
+mod send_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn test_send_trait_assertions() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send::<Vm>();
+        assert_send::<ucode::RootedValue>();
+        assert_send_sync::<ucode::BreakHandle>();
+    }
+
+    #[test]
+    fn test_vm_and_rooted_value_move_across_threads() {
+        let mut vm = Vm::new();
+        let rooted = vm
+            .eval_rooted("let c = { msg: 'moved' }; c.self = c; c")
+            .unwrap();
+
+        let (mut vm, rooted) = std::thread::spawn(move || {
+            let n: i64 = vm.eval_into("20 + 22").unwrap();
+            assert_eq!(n, 42);
+            vm.gc();
+            assert_eq!(
+                rooted.as_value(&vm).object_get("msg").unwrap().as_str(),
+                Some("moved")
+            );
+            (vm, rooted)
+        })
+        .join()
+        .unwrap();
+
+        vm.gc();
+        assert_eq!(
+            rooted
+                .as_value(&vm)
+                .object_get("self")
+                .unwrap()
+                .object_get("msg")
+                .unwrap()
+                .as_str(),
+            Some("moved")
+        );
+    }
+
+    #[test]
+    fn test_concurrent_rooted_value_drop_stress() {
+        let mut vm = Vm::new();
+        let initial_roots: Vec<_> = (0..32)
+            .map(|i| {
+                vm.eval_rooted(&format!("let o = {{ i: {i} }}; o.self = o; o"))
+                    .unwrap()
+            })
+            .collect();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&barrier);
+
+        // Thread B concurrently clones and drops RootedValues while Thread A runs eval + gc.
+        let worker = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..20 {
+                let clones: Vec<_> = initial_roots.iter().cloned().collect();
+                for r in &clones {
+                    assert_eq!(r.kind(), ValueType::Object);
+                }
+                drop(clones);
+            }
+            drop(initial_roots);
+        });
+
+        barrier.wait();
+        for i in 0..40 {
+            let sum: i64 = vm
+                .eval_into(&format!(
+                    "let a = {{ k: {i} }}; a.self = a; a.k + 1"
+                ))
+                .unwrap();
+            assert_eq!(sum, i + 1);
+            if i % 4 == 0 {
+                vm.gc();
+            }
+        }
+
+        worker.join().unwrap();
+        vm.gc();
+    }
+
+    #[test]
+    fn test_send_callback_reentrant_rooting_no_deadlock() {
+        let mut vm = Vm::new();
+
+        let reentrant_rooter = vm.create_function(|ctx| {
+            let obj = ctx.object();
+            obj.object_set("v", ctx.i64(77));
+            let r1 = ctx.root(&obj);
+            let r2 = r1.clone();
+            drop(r1);
+            let val = ctx.unroot(&r2).object_get("v").unwrap();
+            drop(r2);
+            Ok(val)
+        });
+        vm.set_global("reentrant_rooter", reentrant_rooter);
+
+        let res: i64 = vm.eval_into("reentrant_rooter()").unwrap();
+        assert_eq!(res, 77);
+    }
+}
