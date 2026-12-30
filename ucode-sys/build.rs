@@ -42,7 +42,7 @@ fn main() {
     });
     let has_object_iter = paths.include_dirs.iter().any(|inc| {
         std::fs::read_to_string(inc.join("ucode/types.h"))
-            .map(|s| s.contains("uc_object_iterator_t"))
+            .map(|s| s.contains("uc_object_iterator_init") && s.contains("ucv_object_lookup"))
             .unwrap_or(false)
     });
     let has_reserved = paths.include_dirs.iter().any(|inc| {

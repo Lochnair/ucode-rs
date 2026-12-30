@@ -92,20 +92,24 @@ void uc_shim_program_put(uc_program_t *prog) {
 void *uc_shim_vm_get_reserved(const uc_vm_t *vm) {
     if (!vm)
         return NULL;
+    void *ptr = NULL;
 #ifdef UCODE_HAS_RESERVED
-    return vm->reserved;
+    memcpy(&ptr, &vm->reserved, sizeof(ptr));
 #else
-    return vm->_reserved;
+    _Static_assert(sizeof(vm->_reserved) >= sizeof(void *), "uc_vm_t._reserved too small");
+    memcpy(&ptr, &vm->_reserved, sizeof(ptr));
 #endif
+    return ptr;
 }
 
 void uc_shim_vm_set_reserved(uc_vm_t *vm, void *ptr) {
     if (!vm)
         return;
 #ifdef UCODE_HAS_RESERVED
-    vm->reserved = ptr;
+    memcpy(&vm->reserved, &ptr, sizeof(ptr));
 #else
-    vm->_reserved = ptr;
+    _Static_assert(sizeof(vm->_reserved) >= sizeof(void *), "uc_vm_t._reserved too small");
+    memcpy(&vm->_reserved, &ptr, sizeof(ptr));
 #endif
 }
 
