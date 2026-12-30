@@ -71,10 +71,21 @@ pub struct BreakHandle {
 }
 
 impl BreakHandle {
+    /// Returns `true` if the linked `libucode` supports `uc_vm_break_request`.
+    ///
+    /// Upstream `ucode` (including the `vendored` feature and OpenWrt SNAPSHOT) returns `true`.
+    /// Older packaged `libucode` builds such as OpenWrt 25.12.7 do not provide
+    /// `uc_vm_break_request`, in which case this returns `false` and [`Self::request_break`]
+    /// is a no-op.
+    pub fn is_supported() -> bool {
+        unsafe { sys::uc_shim_has_break() }
+    }
+
     /// Request that the associated [`Vm`] interrupt execution at the next bytecode boundary
     /// and return [`Error::Break`].
     ///
     /// Safe to call from any thread at any time, including after the [`Vm`] has been dropped.
+    /// If [`Self::is_supported`] is `false`, this is a no-op.
     pub fn request_break(&self) {
         let guard = self.state.vm_ptr.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(vm_ptr) = *guard {

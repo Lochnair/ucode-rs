@@ -123,4 +123,84 @@ jobs:
 
           cargo test --workspace --no-run \
             --target "$TARGET" \
-            --features "${{ matrix.mode.features }}"
+            --features "${{ matrix.mode.features }}" \
+            --message-format=json > /tmp/cargo-tests.jsonl
+
+          if [ "${{ matrix.mode.name }}" = "vendored-ucode" ]; then
+            BUNDLE="qemu-bundle-$TARGET"
+            mkdir -p "$BUNDLE/bins" "$BUNDLE/sysroot/lib" "$BUNDLE/sysroot/usr/lib"
+
+            python3 - "$BUNDLE/bins" < /tmp/cargo-tests.jsonl << 'PY'
+          import json, os, shutil, sys
+          out_dir = sys.argv[1]
+          seen = set()
+          for line in sys.stdin:
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              msg = json.loads(line)
+              if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test"):
+                  exe = msg.get("executable")
+                  if exe and exe not in seen and os.path.isfile(exe):
+                      seen.add(exe)
+                      name = msg["target"]["name"].replace("-", "_")
+                      kind = msg["target"]["kind"][0]
+                      dst = os.path.join(out_dir, f"{name}-{kind}")
+                      shutil.copy2(exe, dst)
+                      print(f"Bundled test binary: {dst}")
+          PY
+
+            # Copy musl dynamic linker and runtime shared libraries for qemu-user.
+            cp -a "$TOOLCHAIN_DIR"/lib/*.so* "$BUNDLE/sysroot/lib/" 2>/dev/null || true
+            cp -a "$STAGING_DIR"/usr/lib/libjson-c.so* "$BUNDLE/sysroot/usr/lib/" 2>/dev/null || true
+            ls -la "$BUNDLE/bins" "$BUNDLE/sysroot/lib" "$BUNDLE/sysroot/usr/lib"
+            tar -czf "${BUNDLE}.tar.gz" -C "$BUNDLE" .
+          fi
+
+      - name: Upload test bundle for QEMU runtime tests
+        if: matrix.mode.name == 'vendored-ucode'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-bundle-${{ matrix.sdk.target }}
+          path: qemu-bundle-${{ matrix.sdk.target }}.tar.gz
+          retention-days: 1
+
+  openwrt-qemu:
+    name: QEMU Runtime ${{ matrix.name }}
+    needs: openwrt-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: armsr-armv8 (aarch64 LE)
+            target: aarch64-unknown-linux-musl
+            qemu: qemu-aarch64
+          - name: armsr-armv7 (armv7 LE 32-bit)
+            target: armv7-unknown-linux-musleabihf
+            qemu: qemu-arm
+          - name: ath79-generic (mips BE 32-bit)
+            target: mips-unknown-linux-musl
+            qemu: qemu-mips
+
+    steps:
+      - name: Download cross-compiled test bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-bundle-${{ matrix.target }}
+          path: bundle
+
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+
+      - name: Run test binaries under ${{ matrix.qemu }}
+        run: |
+          set -euo pipefail
+          tar -xzf "bundle/qemu-bundle-${{ matrix.target }}.tar.gz" -C bundle
+          ls -la bundle/bins bundle/sysroot/lib bundle/sysroot/usr/lib
+          for bin in bundle/bins/*; do
+            echo "=== Running $(basename "$bin") under ${{ matrix.qemu }} ==="
+            ${{ matrix.qemu }} -L "$PWD/bundle/sysroot" -E LD_LIBRARY_PATH=/lib:/usr/lib "$bin"
+          done

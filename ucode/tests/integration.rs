@@ -805,6 +805,10 @@ fn test_break_handle_send_sync_traits() {
 
 #[test]
 fn test_break_handle_interrupts_runaway_script_and_recovers() {
+    assert!(
+        ucode::BreakHandle::is_supported(),
+        "linked libucode does not support uc_vm_break_request"
+    );
     let break_handle = {
         let mut vm = Vm::new();
         let bh = vm.break_handle();
