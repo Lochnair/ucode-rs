@@ -130,24 +130,26 @@ jobs:
             BUNDLE="qemu-bundle-$TARGET"
             mkdir -p "$BUNDLE/bins" "$BUNDLE/sysroot/lib" "$BUNDLE/sysroot/usr/lib"
 
-            python3 - "$BUNDLE/bins" < /tmp/cargo-tests.jsonl << 'PY'
+            python3 - "$BUNDLE/bins" /tmp/cargo-tests.jsonl << 'PY'
           import json, os, shutil, sys
-          out_dir = sys.argv[1]
+          out_dir, jsonl_path = sys.argv[1], sys.argv[2]
           seen = set()
-          for line in sys.stdin:
-              line = line.strip()
-              if not line.startswith("{"):
-                  continue
-              msg = json.loads(line)
-              if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test"):
-                  exe = msg.get("executable")
-                  if exe and exe not in seen and os.path.isfile(exe):
-                      seen.add(exe)
-                      name = msg["target"]["name"].replace("-", "_")
-                      kind = msg["target"]["kind"][0]
-                      dst = os.path.join(out_dir, f"{name}-{kind}")
-                      shutil.copy2(exe, dst)
-                      print(f"Bundled test binary: {dst}")
+          with open(jsonl_path, "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line.startswith("{"):
+                      continue
+                  msg = json.loads(line)
+                  if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test"):
+                      exe = msg.get("executable")
+                      if exe and exe not in seen and os.path.isfile(exe):
+                          seen.add(exe)
+                          name = msg["target"]["name"].replace("-", "_")
+                          kind = msg["target"]["kind"][0]
+                          dst = os.path.join(out_dir, f"{name}-{kind}")
+                          shutil.copy2(exe, dst)
+                          print(f"Bundled test binary: {dst}")
+          assert seen, "No test binaries found in cargo-tests.jsonl"
           PY
 
             # Copy musl dynamic linker and runtime shared libraries for qemu-user.
